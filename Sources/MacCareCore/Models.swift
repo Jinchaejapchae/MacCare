@@ -233,6 +233,7 @@ public enum ProcessSortMode: String, CaseIterable, Identifiable, Sendable {
 }
 
 public enum CleanupCategory: String, CaseIterable, Identifiable, Codable, Sendable {
+    case appLeftovers
     case systemCaches
     case developerCaches
     case staleNodeModules
@@ -244,6 +245,7 @@ public enum CleanupCategory: String, CaseIterable, Identifiable, Codable, Sendab
 
     public var title: String {
         switch self {
+        case .appLeftovers: return "앱 삭제 잔여물"
         case .systemCaches: return "시스템 · 앱 캐시"
         case .developerCaches: return "개발자 캐시"
         case .staleNodeModules: return "오래된 node_modules"
@@ -255,17 +257,19 @@ public enum CleanupCategory: String, CaseIterable, Identifiable, Codable, Sendab
 
     public var subtitle: String {
         switch self {
+        case .appLeftovers: return "삭제된 앱의 Library 잔여 파일·설정·LaunchAgents (수동 확인 후 선택)"
         case .systemCaches: return "앱 재실행 시 다시 만들어지는 캐시 및 로그"
         case .developerCaches: return "Homebrew · npm · pnpm · pip · uv · Xcode DerivedData"
         case .staleNodeModules: return "지정 기간 이상 수정 없는 프로젝트의 node_modules"
         case .localAIModels: return "HuggingFace · Ollama · MLX · LM Studio 모델 (수동 선택)"
-        case .downloadsAndTrash: return "오래되었거나 100MB 이상인 다운로드 파일 및 휴지통"
+        case .downloadsAndTrash: return "설치 파일(.dmg/.pkg) · 대용량 · 오래된 다운로드 및 휴지통"
         case .docker: return "docker builder/image prune 대상 (복구 불가 · 수동 실행)"
         }
     }
 
     public var symbolName: String {
         switch self {
+        case .appLeftovers: return "app.badge.checkmark"
         case .systemCaches: return "internaldrive"
         case .developerCaches: return "hammer"
         case .staleNodeModules: return "shippingbox"

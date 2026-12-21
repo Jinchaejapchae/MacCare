@@ -268,16 +268,32 @@ public enum CleanupCatalog {
         return now.timeIntervalSince(lastModified) >= thresholdSeconds
     }
 
+    public static let installerExtensions: Set<String> = ["dmg", "pkg", "xip", "mpkg"]
+
+    public static func isInstallerFile(_ fileName: String) -> Bool {
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        return installerExtensions.contains(ext)
+    }
+
     public static func shouldReportDownload(
         sizeBytes: UInt64,
         lastModified: Date?,
         now: Date,
         staleDaysThreshold: Int,
-        largeMBThreshold: Int
+        largeMBThreshold: Int,
+        fileName: String = ""
     ) -> Bool {
         let largeBytes = UInt64(max(1, largeMBThreshold)) * 1_000_000
         if sizeBytes >= largeBytes {
             return true
+        }
+        if !fileName.isEmpty && isInstallerFile(fileName) {
+            if sizeBytes >= 10_000_000 {
+                return true
+            }
+            if let lastModified, now.timeIntervalSince(lastModified) >= 7 * 86_400.0 && sizeBytes >= 1_000_000 {
+                return true
+            }
         }
         guard let lastModified else { return false }
         let thresholdSeconds = Double(max(1, staleDaysThreshold)) * 86_400.0

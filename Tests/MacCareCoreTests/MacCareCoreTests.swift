@@ -153,4 +153,81 @@ final class MacCareCoreTests: XCTestCase {
         XCTAssertEqual(Formatters.menuBarText(style: .both, cpuPercent: 18.4, memoryPercent: 64.9), "C 18% · R 65%")
         XCTAssertEqual(Formatters.menuBarText(style: .iconOnly, cpuPercent: 18, memoryPercent: 64), "")
     }
+
+    func testAppLeftoverNormalization() {
+        XCTAssertEqual(AppLeftoversMatcher.normalizeIdentifier(from: "com.spotify.client.savedState"), "com.spotify.client")
+        XCTAssertEqual(AppLeftoversMatcher.normalizeIdentifier(from: "com.spotify.client.plist"), "com.spotify.client")
+        XCTAssertEqual(AppLeftoversMatcher.normalizeIdentifier(from: "com.spotify.client.binarycookies"), "com.spotify.client")
+        XCTAssertEqual(AppLeftoversMatcher.normalizeIdentifier(from: "UB8T346G9K.group.com.vendor.oldapp"), "com.vendor.oldapp")
+        XCTAssertEqual(AppLeftoversMatcher.normalizeIdentifier(from: "group.com.vendor.oldapp"), "com.vendor.oldapp")
+    }
+
+    func testAppLeftoverDetectionAndProtection() {
+        let installed = [
+            InstalledAppRecord(bundleID: "com.spotify.client", name: "Spotify"),
+            InstalledAppRecord(bundleID: "com.google.Chrome", name: "Google Chrome"),
+            InstalledAppRecord(bundleID: "com.tinyspeck.slackmacgap", name: "Slack")
+        ]
+
+        // 삭제된 앱은 탐지되어야 함
+        XCTAssertTrue(AppLeftoversMatcher.isOrphaned(entryName: "com.removed.sampleapp", installedApps: installed))
+        XCTAssertTrue(AppLeftoversMatcher.isOrphaned(entryName: "com.google.drivefs", installedApps: installed))
+        XCTAssertTrue(AppLeftoversMatcher.isOrphaned(entryName: "com.removed.sampleapp.plist", installedApps: installed))
+        XCTAssertTrue(AppLeftoversMatcher.isOrphaned(entryName: "2HCKV38DAK.group.com.removed.sampleapp", installedApps: installed))
+
+        // 설치된 앱 및 헬퍼/하위 항목은 보호되어야 함
+        XCTAssertFalse(AppLeftoversMatcher.isOrphaned(entryName: "com.spotify.client", installedApps: installed))
+        XCTAssertFalse(AppLeftoversMatcher.isOrphaned(entryName: "com.spotify.client.helper", installedApps: installed))
+        XCTAssertFalse(AppLeftoversMatcher.isOrphaned(entryName: "com.google.Chrome.plist", installedApps: installed))
+        XCTAssertFalse(AppLeftoversMatcher.isOrphaned(entryName: "com.tinyspeck.slackmacgap", installedApps: installed))
+
+        // 실행 중인 앱 보호
+        XCTAssertFalse(AppLeftoversMatcher.isOrphaned(
+            entryName: "com.temp.runner",
+            installedApps: installed,
+            runningBundleIDs: ["com.temp.runner"]
+        ))
+
+        // 시스템 / 보호 / 비-역도메인 이름은 절대 잔여물로 올리지 않음
+        XCTAssertFalse(AppLeftoversMatcher.isOrphaned(entryName: "com.apple.Safari", installedApps: installed))
+        XCTAssertFalse(AppLeftoversMatcher.isOrphaned(entryName: "group.com.apple.notes", installedApps: installed))
+        XCTAssertFalse(AppLeftoversMatcher.isOrphaned(entryName: "com.jinchaejapchae.maccare", installedApps: installed))
+        XCTAssertFalse(AppLeftoversMatcher.isOrphaned(entryName: "CrashReporter", installedApps: installed))
+        XCTAssertFalse(AppLeftoversMatcher.isOrphaned(entryName: "RandomFolder", installedApps: installed))
+    }
+
+    func testInstallerFileDetectionInDownloads() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let recent = now.addingTimeInterval(-2 * 86_400)
+        let eightDaysAgo = now.addingTimeInterval(-8 * 86_400)
+
+        XCTAssertTrue(CleanupCatalog.isInstallerFile("App.dmg"))
+        XCTAssertTrue(CleanupCatalog.isInstallerFile("Setup.PKG"))
+        XCTAssertFalse(CleanupCatalog.isInstallerFile("notes.pdf"))
+
+        XCTAssertTrue(CleanupCatalog.shouldReportDownload(
+            sizeBytes: 25_000_000,
+            lastModified: recent,
+            now: now,
+            staleDaysThreshold: 30,
+            largeMBThreshold: 100,
+            fileName: "App.dmg"
+        ))
+        XCTAssertTrue(CleanupCatalog.shouldReportDownload(
+            sizeBytes: 2_000_000,
+            lastModified: eightDaysAgo,
+            now: now,
+            staleDaysThreshold: 30,
+            largeMBThreshold: 100,
+            fileName: "Tool.pkg"
+        ))
+        XCTAssertFalse(CleanupCatalog.shouldReportDownload(
+            sizeBytes: 25_000_000,
+            lastModified: recent,
+            now: now,
+            staleDaysThreshold: 30,
+            largeMBThreshold: 100,
+            fileName: "video.mp4"
+        ))
+    }
 }

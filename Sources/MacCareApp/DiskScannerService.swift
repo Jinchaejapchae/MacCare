@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import MacCareCore
 
 struct ScanProgress: Sendable {
@@ -18,7 +19,15 @@ final class DiskScannerService: @unchecked Sendable {
         let now = Date()
         var count = 0
 
-        // 1. 카탈로그 기반 규칙 스캔 (개발자 캐시, 시스템·앱 캐시, 로컬 AI 모델)
+        // 1. 삭제된 앱 잔여물 스캔 (Application Support, Caches, Preferences, LaunchAgents, Containers 등)
+        if !Task.isCancelled {
+            progress(ScanProgress(phase: "삭제된 앱 잔여물 확인 중…", scannedCount: count))
+            let leftovers = scanAppLeftovers(homeDirectory: homeDirectory)
+            results.append(contentsOf: leftovers)
+            count += leftovers.count
+        }
+
+        // 2. 카탈로그 기반 규칙 스캔 (개발자 캐시, 시스템·앱 캐시, 로컬 AI 모델)
         for rule in CleanupCatalog.rules {
             if Task.isCancelled { return results }
             progress(ScanProgress(phase: "\(rule.name) 확인 중…", scannedCount: count))
@@ -56,7 +65,7 @@ final class DiskScannerService: @unchecked Sendable {
             }
         }
 
-        // 2. 다운로드 폴더 (대용량 또는 오래된 항목) 및 휴지통
+        // 3. 다운로드 폴더 (설치 파일 · 대용량 · 오래된 항목) 및 휴지통
         if !Task.isCancelled {
             progress(ScanProgress(phase: "다운로드 · 휴지통 확인 중…", scannedCount: count))
             let downloadItems = scanDownloads(
@@ -74,7 +83,7 @@ final class DiskScannerService: @unchecked Sendable {
             }
         }
 
-        // 3. 오래된 node_modules 스캔 (사용자 지정 루트, 중복 방지, 최대 깊이 제한)
+        // 4. 오래된 node_modules 스캔 (사용자 지정 루트, 중복 방지, 최대 깊이 제한)
         if !Task.isCancelled {
             progress(ScanProgress(phase: "오래된 node_modules 탐색 중…", scannedCount: count))
             let nodeModules = scanStaleNodeModules(
@@ -87,13 +96,21 @@ final class DiskScannerService: @unchecked Sendable {
             count += nodeModules.count
         }
 
-        // 4. Docker 미사용 캐시/이미지 조회
+        // 5. Docker 미사용 캐시/이미지 조회
         if !Task.isCancelled {
             progress(ScanProgress(phase: "Docker 캐시 조회 중…", scannedCount: count))
             results.append(contentsOf: scanDocker())
         }
 
-        return results.sorted { $0.sizeBytes > $1.sizeBytes }
+        // 같은 경로가 appLeftovers와 systemCaches에 중복 노출되지 않도록 먼저 발견된 항목 우선 유지
+        var seenPaths = Set<String>()
+        let deduped = results.filter { item in
+            let key = CleanupSafety.standardize(item.path).lowercased()
+            if seenPaths.contains(key) { return false }
+            seenPaths.insert(key)
+            return true
+        }
+        return deduped.sorted { $0.sizeBytes > $1.sizeBytes }
     }
 
     private func scanChildren(
@@ -164,13 +181,23 @@ final class DiskScannerService: @unchecked Sendable {
                 lastModified: modDate,
                 now: now,
                 staleDaysThreshold: staleDays,
-                largeMBThreshold: largeMB
+                largeMBThreshold: largeMB,
+                fileName: name
             ) else {
                 continue
             }
 
+            let isInstaller = CleanupCatalog.isInstallerFile(name)
             let isLarge = size >= UInt64(max(1, largeMB)) * 1_000_000
-            let reason = isLarge ? "\(largeMB)MB 이상 대용량 파일" : "\(staleDays)일 이상 경과"
+            let ext = (name as NSString).pathExtension.lowercased()
+            let reason: String
+            if isInstaller {
+                reason = "설치 끝난 설치 파일(.\(ext))"
+            } else if isLarge {
+                reason = "\(largeMB)MB 이상 대용량 파일"
+            } else {
+                reason = "\(staleDays)일 이상 경과"
+            }
             items.append(
                 CleanupItem(
                     id: "download::\(path)",
@@ -405,6 +432,130 @@ final class DiskScannerService: @unchecked Sendable {
             total &+= UInt64(max(0, bytes))
         }
         return total
+    }
+
+    private func scanAppLeftovers(homeDirectory: String) -> [CleanupItem] {
+        let installedApps = collectInstalledApps(homeDirectory: homeDirectory)
+        let runningBundleIDs = Set(
+            NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier?.lowercased() }
+        )
+
+        var items: [CleanupItem] = []
+        for location in LeftoverLocation.allCases {
+            if Task.isCancelled { break }
+            let dirPath = (homeDirectory as NSString).appendingPathComponent(location.relativePath)
+            guard let entries = try? fileManager.contentsOfDirectory(atPath: dirPath) else {
+                continue
+            }
+
+            for entryName in entries {
+                if Task.isCancelled { break }
+                if entryName.hasPrefix(".") { continue }
+                guard AppLeftoversMatcher.isOrphaned(
+                    entryName: entryName,
+                    installedApps: installedApps,
+                    runningBundleIDs: runningBundleIDs
+                ) else {
+                    continue
+                }
+
+                let fullPath = (dirPath as NSString).appendingPathComponent(entryName)
+                guard CleanupSafety.validateTrashTarget(
+                    path: fullPath,
+                    homeDirectory: homeDirectory,
+                    resolvedPath: URL(fileURLWithPath: fullPath).resolvingSymlinksInPath().path
+                ).isAllowed else {
+                    continue
+                }
+
+                let size = entrySize(atPath: fullPath)
+                guard size >= location.minimumSizeBytes else { continue }
+
+                let modDate = modificationDate(atPath: fullPath)
+                let normalizedID = AppLeftoversMatcher.normalizeIdentifier(from: entryName)
+                let note: String
+                if location == .launchAgents {
+                    note = "삭제된 앱(\(normalizedID))의 백그라운드 자동실행 plist · 확인 후 휴지통 이동"
+                } else {
+                    note = "설치 목록에 없는 앱(\(normalizedID))의 잔여 파일 · 확인 후 선택"
+                }
+
+                items.append(
+                    CleanupItem(
+                        id: "leftover::\(location.rawValue)::\(fullPath)",
+                        category: .appLeftovers,
+                        name: AppLeftoversMatcher.displayLabel(for: entryName, location: location),
+                        path: fullPath,
+                        sizeBytes: size,
+                        lastModified: modDate,
+                        note: note,
+                        risk: .review,
+                        action: .trashPath,
+                        recommendedSelected: false
+                    )
+                )
+            }
+        }
+        return items
+    }
+
+    private func collectInstalledApps(homeDirectory: String) -> [InstalledAppRecord] {
+        let roots = [
+            "/Applications",
+            "/Applications/Utilities",
+            "/Applications/Setapp",
+            "/System/Applications",
+            "/System/Applications/Utilities",
+            "/System/Library/CoreServices",
+            (homeDirectory as NSString).appendingPathComponent("Applications")
+        ]
+
+        var records = Set<InstalledAppRecord>()
+        for root in roots {
+            collectAppBundles(in: root, maxDepth: 2, into: &records)
+        }
+        return Array(records)
+    }
+
+    private func collectAppBundles(
+        in directoryPath: String,
+        maxDepth: Int,
+        into records: inout Set<InstalledAppRecord>
+    ) {
+        guard maxDepth >= 0, let entries = try? fileManager.contentsOfDirectory(atPath: directoryPath) else {
+            return
+        }
+
+        for entry in entries {
+            let fullPath = (directoryPath as NSString).appendingPathComponent(entry)
+            if entry.lowercased().hasSuffix(".app") {
+                let appName = String(entry.dropLast(4))
+                let plistPath = (fullPath as NSString).appendingPathComponent("Contents/Info.plist")
+                var bundleID = ""
+                var displayName = appName
+                if let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
+                   let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+                    bundleID = (dict["CFBundleIdentifier"] as? String) ?? ""
+                    if let name = dict["CFBundleDisplayName"] as? String, !name.isEmpty {
+                        displayName = name
+                    } else if let name = dict["CFBundleName"] as? String, !name.isEmpty {
+                        displayName = name
+                    }
+                }
+                records.insert(InstalledAppRecord(bundleID: bundleID, name: displayName))
+                if displayName.lowercased() != appName.lowercased() {
+                    records.insert(InstalledAppRecord(bundleID: bundleID, name: appName))
+                }
+                continue
+            }
+
+            if maxDepth > 0 && !entry.hasPrefix(".") {
+                var isDir: ObjCBool = false
+                if fileManager.fileExists(atPath: fullPath, isDirectory: &isDir), isDir.boolValue {
+                    collectAppBundles(in: fullPath, maxDepth: maxDepth - 1, into: &records)
+                }
+            }
+        }
     }
 
     private func modificationDate(atPath path: String) -> Date? {
