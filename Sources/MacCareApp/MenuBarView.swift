@@ -4,7 +4,6 @@ import MacCareCore
 
 struct MenuBarView: View {
     @ObservedObject var model: AppModel
-    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -263,8 +262,6 @@ struct MenuBarView: View {
     }
 
     private func openDashboard(tab: DashboardTab) {
-        model.activeTab = tab
-        openWindow(id: "dashboard")
-        NSApp.activate(ignoringOtherApps: true)
+        model.openDashboard(tab: tab)
     }
 }

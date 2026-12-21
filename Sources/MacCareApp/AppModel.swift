@@ -24,6 +24,10 @@ enum DashboardTab: String, CaseIterable, Identifiable {
 
 @MainActor
 final class AppModel: ObservableObject {
+    static let shared = AppModel()
+
+    var onOpenDashboard: (() -> Void)?
+
     @Published var snapshot: SystemSnapshot = .empty
     @Published var hardware: SystemHardwareInfo = .unknown
     @Published var cpuHistory: [Double] = []
@@ -151,6 +155,13 @@ final class AppModel: ObservableObject {
 
     var selectedHasDestructive: Bool {
         selectedCleanupItems.contains { $0.risk == .destructive }
+    }
+
+    func openDashboard(tab: DashboardTab? = nil) {
+        if let tab {
+            activeTab = tab
+        }
+        onOpenDashboard?()
     }
 
     func setDashboardVisible(_ visible: Bool) {
