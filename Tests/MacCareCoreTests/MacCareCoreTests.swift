@@ -1,8 +1,9 @@
-import XCTest
+import Testing
+import Foundation
 @testable import MacCareCore
 
-final class MacCareCoreTests: XCTestCase {
-    func testCPUTickDeltaComputation() {
+@Suite struct MacCareCoreTests {
+    @Test func testCPUTickDeltaComputation() {
         let prev = CPUTickSample(user: 1000, system: 500, idle: 3500, nice: 0)
         let curr = CPUTickSample(user: 1200, system: 600, idle: 4200, nice: 0)
         let snap = MetricsParsers.cpuSnapshot(
@@ -11,14 +12,14 @@ final class MacCareCoreTests: XCTestCase {
             coreCount: 8,
             loadAverage: [1.5, 1.2, 1.0]
         )
-        XCTAssertEqual(snap.userPercent, 20.0, accuracy: 0.01)
-        XCTAssertEqual(snap.systemPercent, 10.0, accuracy: 0.01)
-        XCTAssertEqual(snap.idlePercent, 70.0, accuracy: 0.01)
-        XCTAssertEqual(snap.totalPercent, 30.0, accuracy: 0.01)
+        XCTAssertEqualAcc(snap.userPercent, 20.0, accuracy: 0.01)
+        XCTAssertEqualAcc(snap.systemPercent, 10.0, accuracy: 0.01)
+        XCTAssertEqualAcc(snap.idlePercent, 70.0, accuracy: 0.01)
+        XCTAssertEqualAcc(snap.totalPercent, 30.0, accuracy: 0.01)
         XCTAssertEqual(snap.coreCount, 8)
     }
 
-    func testCPUTickCounterResetSafety() {
+    @Test func testCPUTickCounterResetSafety() {
         let prev = CPUTickSample(user: 5000, system: 2000, idle: 9000, nice: 0)
         let curr = CPUTickSample(user: 100, system: 50, idle: 200, nice: 0)
         let snap = MetricsParsers.cpuSnapshot(previous: prev, current: curr, coreCount: 4, loadAverage: [0, 0, 0])
@@ -26,7 +27,7 @@ final class MacCareCoreTests: XCTestCase {
         XCTAssertEqual(snap.idlePercent, 100.0)
     }
 
-    func testParseVMStatAppleSiliconPageSize() {
+    @Test func testParseVMStatAppleSiliconPageSize() {
         let sample = """
         Mach Virtual Memory Statistics: (page size of 16384 bytes)
         Pages free:                               10000.
@@ -49,14 +50,14 @@ final class MacCareCoreTests: XCTestCase {
         XCTAssertEqual(mem.usedBytes, (50_000 + 15_000 + 10_000) * 16_384)
     }
 
-    func testParseSwapUsage() {
+    @Test func testParseSwapUsage() {
         let sample = "vm.swapusage: total = 4096.00M  used = 1536.50M  free = 2559.50M  (encrypted)"
         let swap = MetricsParsers.parseSwapUsage(sample)
         XCTAssertEqual(swap.totalBytes, 4096 * 1_048_576)
         XCTAssertEqual(swap.usedBytes, UInt64(1536.5 * 1_048_576))
     }
 
-    func testParsePSOutputAndProtection() {
+    @Test func testParsePSOutputAndProtection() {
         let output = """
             1     0   0.3   18432 /sbin/launchd
           250     1  42.5  300000 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer -daemon
@@ -83,7 +84,7 @@ final class MacCareCoreTests: XCTestCase {
         XCTAssertEqual(ollama?.tag, .ai)
     }
 
-    func testParseDockerDF() {
+    @Test func testParseDockerDF() {
         let output = """
         Images|3.42GB (68%)
         Containers|12MB (10%)
@@ -96,7 +97,7 @@ final class MacCareCoreTests: XCTestCase {
         XCTAssertEqual(summary.buildCacheReclaimableBytes, 1_850_000_000)
     }
 
-    func testCleanupSafetyAllowsValidTargets() {
+    @Test func testCleanupSafetyAllowsValidTargets() {
         let home = "/Users/tester"
         XCTAssertTrue(CleanupSafety.validateTrashTarget(path: "\(home)/Library/Caches/Homebrew", homeDirectory: home).isAllowed)
         XCTAssertTrue(CleanupSafety.validateTrashTarget(path: "\(home)/Library/Developer/Xcode/DerivedData", homeDirectory: home).isAllowed)
@@ -105,7 +106,7 @@ final class MacCareCoreTests: XCTestCase {
         XCTAssertTrue(CleanupSafety.validateTrashTarget(path: "\(home)/Downloads/installer.dmg", homeDirectory: home).isAllowed)
     }
 
-    func testCleanupSafetyBlocksDangerousTargets() {
+    @Test func testCleanupSafetyBlocksDangerousTargets() {
         let home = "/Users/tester"
         XCTAssertFalse(CleanupSafety.validateTrashTarget(path: "/", homeDirectory: home).isAllowed)
         XCTAssertFalse(CleanupSafety.validateTrashTarget(path: home, homeDirectory: home).isAllowed)
@@ -127,14 +128,14 @@ final class MacCareCoreTests: XCTestCase {
         ).isAllowed)
     }
 
-    func testParseHumanByteSizeBinaryAndDecimal() {
+    @Test func testParseHumanByteSizeBinaryAndDecimal() {
         XCTAssertEqual(MetricsParsers.parseHumanByteSize("2GB"), 2_000_000_000)
         XCTAssertEqual(MetricsParsers.parseHumanByteSize("2GiB"), 2_147_483_648)
         XCTAssertEqual(MetricsParsers.parseHumanByteSize("1MiB"), 1_048_576)
         XCTAssertEqual(MetricsParsers.parseHumanByteSize("512KiB"), 524_288)
     }
 
-    func testStaleAndDownloadThresholds() {
+    @Test func testStaleAndDownloadThresholds() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let oldDate = now.addingTimeInterval(-45 * 86_400)
         let recentDate = now.addingTimeInterval(-5 * 86_400)
@@ -147,14 +148,14 @@ final class MacCareCoreTests: XCTestCase {
         XCTAssertFalse(CleanupCatalog.shouldReportDownload(sizeBytes: 25_000_000, lastModified: recentDate, now: now, staleDaysThreshold: 30, largeMBThreshold: 100))
     }
 
-    func testFormatters() {
+    @Test func testFormatters() {
         XCTAssertEqual(Formatters.shortPath("/Users/me/Projects/MacCare", homeDirectory: "/Users/me"), "~/Projects/MacCare")
         XCTAssertEqual(Formatters.uptime(90_061), "1일 1시간")
         XCTAssertEqual(Formatters.menuBarText(style: .both, cpuPercent: 18.4, memoryPercent: 64.9), "C 18% · R 65%")
         XCTAssertEqual(Formatters.menuBarText(style: .iconOnly, cpuPercent: 18, memoryPercent: 64), "")
     }
 
-    func testAppLeftoverNormalization() {
+    @Test func testAppLeftoverNormalization() {
         XCTAssertEqual(AppLeftoversMatcher.normalizeIdentifier(from: "com.spotify.client.savedState"), "com.spotify.client")
         XCTAssertEqual(AppLeftoversMatcher.normalizeIdentifier(from: "com.spotify.client.plist"), "com.spotify.client")
         XCTAssertEqual(AppLeftoversMatcher.normalizeIdentifier(from: "com.spotify.client.binarycookies"), "com.spotify.client")
@@ -162,7 +163,7 @@ final class MacCareCoreTests: XCTestCase {
         XCTAssertEqual(AppLeftoversMatcher.normalizeIdentifier(from: "group.com.vendor.oldapp"), "com.vendor.oldapp")
     }
 
-    func testAppLeftoverDetectionAndProtection() {
+    @Test func testAppLeftoverDetectionAndProtection() {
         let installed = [
             InstalledAppRecord(bundleID: "com.spotify.client", name: "Spotify"),
             InstalledAppRecord(bundleID: "com.google.Chrome", name: "Google Chrome"),
@@ -196,7 +197,7 @@ final class MacCareCoreTests: XCTestCase {
         XCTAssertFalse(AppLeftoversMatcher.isOrphaned(entryName: "RandomFolder", installedApps: installed))
     }
 
-    func testInstallerFileDetectionInDownloads() {
+    @Test func testInstallerFileDetectionInDownloads() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let recent = now.addingTimeInterval(-2 * 86_400)
         let eightDaysAgo = now.addingTimeInterval(-8 * 86_400)
@@ -231,7 +232,7 @@ final class MacCareCoreTests: XCTestCase {
         ))
     }
 
-    func testAutoCleanPolicyThrottlingAndActiveTools() {
+    @Test func testAutoCleanPolicyThrottlingAndActiveTools() {
         let settings = AppSettings.defaultSettings(homeDirectory: "/Users/me")
         XCTAssertTrue(AutoCleanPolicy.shouldRunBackgroundScan(currentCPUPercent: 20, memoryPressure: .normal, settings: settings).allowed)
         XCTAssertFalse(AutoCleanPolicy.shouldRunBackgroundScan(currentCPUPercent: 60, memoryPressure: .normal, settings: settings).allowed)
@@ -248,7 +249,7 @@ final class MacCareCoreTests: XCTestCase {
         XCTAssertFalse(active.contains("dev-cargo"))
     }
 
-    func testAutoCleanPolicyPriorityAndFiltering() {
+    @Test func testAutoCleanPolicyPriorityAndFiltering() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let oldDate = now.addingTimeInterval(-48 * 3_600)
         let recentDate = now.addingTimeInterval(-2 * 3_600)
@@ -345,7 +346,7 @@ final class MacCareCoreTests: XCTestCase {
         XCTAssertEqual(elevated.priority, .p1)
     }
 
-    func testAppSettingsBackwardsCompatibleDecode() throws {
+    @Test func testAppSettingsBackwardsCompatibleDecode() throws {
         let oldJSON = #"{"refreshIntervalSeconds":2,"menuBarStyle":"CPU + RAM","staleDaysThreshold":30,"largeDownloadMBThreshold":100,"devScanRoots":[],"alertCPUThreshold":85,"alertRAMThreshold":85}"#
         let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(oldJSON.utf8))
         XCTAssertTrue(decoded.autoMonitorEnabled)
