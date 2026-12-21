@@ -1,0 +1,735 @@
+import SwiftUI
+import AppKit
+import MacCareCore
+
+struct DashboardView: View {
+    @ObservedObject var model: AppModel
+    @State private var terminateCandidate: ProcessItem? = nil
+    @State private var forceTerminateCandidate: ProcessItem? = nil
+    @State private var showCleanupConfirm: Bool = false
+
+    var body: some View {
+        NavigationSplitView {
+            List(
+                DashboardTab.allCases,
+                selection: Binding<DashboardTab?>(
+                    get: { model.activeTab },
+                    set: { if let selected = $0 { model.activeTab = selected } }
+                )
+            ) { tab in
+                Label(tab.rawValue, systemImage: tab.symbolName)
+                    .tag(tab)
+            }
+            .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(min: 158, ideal: 174, max: 210)
+            .safeAreaInset(edge: .bottom) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Divider()
+                    Text(model.hardware.modelIdentifier)
+                        .font(.caption2.weight(.medium))
+                    Text("\(model.hardware.logicalCores)코어 · \(Formatters.memoryGB(model.hardware.totalMemoryBytes))")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
+            }
+        } detail: {
+            VStack(spacing: 0) {
+                if let banner = model.statusBanner {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(banner)
+                            .font(.caption)
+                            .lineLimit(2)
+                        Spacer()
+                        Button {
+                            model.statusBanner = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Color.secondary.opacity(0.08))
+                    Divider()
+                }
+
+                switch model.activeTab {
+                case .overview:
+                    overviewTab
+                case .processes:
+                    processesTab
+                case .cleanup:
+                    cleanupTab
+                case .settings:
+                    settingsTab
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .frame(minWidth: 780, minHeight: 520)
+        .onAppear { model.setDashboardVisible(true) }
+        .onDisappear { model.setDashboardVisible(false) }
+        .confirmationDialog(
+            "프로세스를 종료할까요?",
+            isPresented: Binding(
+                get: { terminateCandidate != nil },
+                set: { if !$0 { terminateCandidate = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let proc = terminateCandidate {
+                Button("정상 종료 (SIGTERM)", role: .destructive) {
+                    model.terminate(proc, force: false)
+                    terminateCandidate = nil
+                }
+                Button("강제 종료 (SIGKILL)...") {
+                    forceTerminateCandidate = proc
+                    terminateCandidate = nil
+                }
+                Button("취소", role: .cancel) {
+                    terminateCandidate = nil
+                }
+            }
+        } message: {
+            if let proc = terminateCandidate {
+                Text("\(proc.displayName) (PID \(proc.pid))\n저장되지 않은 작업은 먼저 저장하세요.")
+            }
+        }
+        .confirmationDialog(
+            "정말 강제 종료(SIGKILL)할까요?",
+            isPresented: Binding(
+                get: { forceTerminateCandidate != nil },
+                set: { if !$0 { forceTerminateCandidate = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let proc = forceTerminateCandidate {
+                Button("강제 종료 실행", role: .destructive) {
+                    model.terminate(proc, force: true)
+                    forceTerminateCandidate = nil
+                }
+                Button("취소", role: .cancel) {
+                    forceTerminateCandidate = nil
+                }
+            }
+        } message: {
+            if let proc = forceTerminateCandidate {
+                Text("\(proc.displayName) (PID \(proc.pid))를 즉시 종료합니다. 복구되지 않을 수 있습니다.")
+            }
+        }
+        .confirmationDialog(
+            model.selectedHasDestructive
+                ? "복구 불가 항목이 포함되어 있습니다. 계속할까요?"
+                : "선택한 항목을 휴지통으로 이동할까요?",
+            isPresented: $showCleanupConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(
+                model.selectedHasDestructive ? "확인하고 정리 실행" : "휴지통으로 이동",
+                role: .destructive
+            ) {
+                model.runSelectedCleanup()
+            }
+            Button("취소", role: .cancel) {}
+        } message: {
+            let count = model.selectedCleanupItems.count
+            let total = Formatters.bytes(model.selectedCleanupBytes)
+            Text("선택된 \(count)개 항목 (약 \(total)).\n휴지통 이동 항목은 휴지통에서 복구할 수 있으며, 휴지통 비우기 및 Docker prune은 즉시 삭제됩니다.")
+        }
+    }
+
+    // MARK: - Overview Tab
+
+    private var overviewTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("시스템 현황")
+                            .font(.title2.weight(.semibold))
+                        Text("\(model.hardware.chipSummary) · \(model.hardware.osVersion)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        model.refreshNow(includeProcesses: true)
+                    } label: {
+                        Label("새로고침", systemImage: "arrow.clockwise")
+                    }
+                    .controlSize(.small)
+                }
+
+                // CPU & RAM panels
+                HStack(alignment: .top, spacing: 14) {
+                    panelBox {
+                        HStack {
+                            Label("CPU 사용량", systemImage: "cpu")
+                                .font(.headline)
+                            Spacer()
+                            Text(Formatters.percent(model.snapshot.cpu.totalPercent))
+                                .font(.title2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(usageColor(for: model.snapshot.cpu.totalPercent))
+                        }
+                        SparklineView(
+                            values: model.cpuHistory,
+                            tint: usageColor(for: model.snapshot.cpu.totalPercent)
+                        )
+                        .frame(height: 82)
+                        HStack {
+                            statMini("사용자", Formatters.percent(model.snapshot.cpu.userPercent))
+                            Spacer()
+                            statMini("시스템", Formatters.percent(model.snapshot.cpu.systemPercent))
+                            Spacer()
+                            statMini("유휴", Formatters.percent(model.snapshot.cpu.idlePercent))
+                        }
+                        if model.snapshot.cpu.loadAverage.count == 3 {
+                            Text(String(
+                                format: "Load Average: %.2f / %.2f / %.2f (1m / 5m / 15m)",
+                                model.snapshot.cpu.loadAverage[0],
+                                model.snapshot.cpu.loadAverage[1],
+                                model.snapshot.cpu.loadAverage[2]
+                            ))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    panelBox {
+                        HStack {
+                            Label("메모리 (RAM)", systemImage: "memorychip")
+                                .font(.headline)
+                            Spacer()
+                            Text(model.snapshot.memory.pressure.label)
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(pressureColor(for: model.snapshot.memory.pressure.label).opacity(0.16))
+                                .foregroundStyle(pressureColor(for: model.snapshot.memory.pressure.label))
+                                .clipShape(Capsule())
+                        }
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(Formatters.memoryGB(model.snapshot.memory.usedBytes))
+                                .font(.title2.weight(.semibold).monospacedDigit())
+                            Text("/ \(Formatters.memoryGB(model.snapshot.memory.totalBytes))")
+                                .font(.callout.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        SparklineView(
+                            values: model.ramHistory,
+                            tint: usageColor(for: model.snapshot.memory.usedPercent)
+                        )
+                        .frame(height: 54)
+                        HStack {
+                            statMini("앱", Formatters.memoryGB(model.snapshot.memory.appBytes))
+                            Spacer()
+                            statMini("와이어드", Formatters.memoryGB(model.snapshot.memory.wiredBytes))
+                            Spacer()
+                            statMini("압축", Formatters.memoryGB(model.snapshot.memory.compressedBytes))
+                            Spacer()
+                            statMini("스왑", Formatters.memoryGB(model.snapshot.memory.swapUsedBytes))
+                        }
+                    }
+                }
+
+                // Disk summary panel
+                panelBox {
+                    HStack {
+                        Label("저장 공간 (/)", systemImage: "internaldrive")
+                            .font(.headline)
+                        Spacer()
+                        Text("여유 \(Formatters.bytes(model.snapshot.disk.availableBytes))")
+                            .font(.callout.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(model.snapshot.disk.usedPercent >= 85 ? .red : .primary)
+                    }
+                    MetricBar(
+                        ratio: model.snapshot.disk.usedPercent / 100.0,
+                        tint: usageColor(for: model.snapshot.disk.usedPercent)
+                    )
+                    HStack {
+                        Text("사용 \(Formatters.bytes(model.snapshot.disk.usedBytes)) / 전체 \(Formatters.bytes(model.snapshot.disk.totalBytes)) (\(Formatters.compactPercent(model.snapshot.disk.usedPercent)))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("디스크 스캔하기") {
+                            model.activeTab = .cleanup
+                            model.startCleanupScan()
+                        }
+                        .controlSize(.small)
+                    }
+                    if model.snapshot.disk.purgeableBytes > 100_000_000 {
+                        Text("APFS 제거 가능(자동 확보) 공간: \(Formatters.bytes(model.snapshot.disk.purgeableBytes))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                // Quick diagnosis hints
+                let highCPU = model.snapshot.cpu.totalPercent >= model.settings.alertCPUThreshold
+                let highRAM = model.snapshot.memory.usedPercent >= model.settings.alertRAMThreshold
+                let highSwap = model.snapshot.memory.swapUsedBytes >= 2_000_000_000
+                if highCPU || highRAM || highSwap {
+                    panelBox(stroke: .orange.opacity(0.45)) {
+                        Label("현재 맥북이 버벅일 수 있는 신호", systemImage: "exclamationmark.triangle")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 4) {
+                            if highCPU {
+                                Text("• CPU 사용률이 \(Formatters.compactPercent(model.snapshot.cpu.totalPercent))로 높습니다. 프로세스 탭에서 상위 작업을 확인하세요.")
+                            }
+                            if highRAM {
+                                Text("• RAM 사용률이 \(Formatters.compactPercent(model.snapshot.memory.usedPercent))로 높습니다. 안 쓰는 브라우저 탭·로컬 AI 서버 종료를 권장합니다.")
+                            }
+                            if highSwap {
+                                Text("• 스왑 메모리가 \(Formatters.memoryGB(model.snapshot.memory.swapUsedBytes)) 사용 중입니다. RAM 부족으로 SSD에 기록 중일 수 있습니다.")
+                            }
+                        }
+                        .font(.caption)
+                    }
+                }
+            }
+            .padding(20)
+        }
+    }
+
+    // MARK: - Processes Tab
+
+    private var processesTab: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text("프로세스")
+                    .font(.title3.weight(.semibold))
+                Spacer()
+                TextField("이름·PID·명령 검색", text: $model.processQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 210)
+                Picker("정렬", selection: $model.processSort) {
+                    ForEach(ProcessSortMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 150)
+                Button {
+                    model.refreshNow(includeProcesses: true)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            HStack(spacing: 6) {
+                tagChip(label: "전체", selected: model.processFilterTag == nil) {
+                    model.processFilterTag = nil
+                }
+                ForEach([ProcessTag.ai, .dev, .browser, .system], id: \.rawValue) { tag in
+                    tagChip(label: tag.rawValue, selected: model.processFilterTag == tag) {
+                        model.processFilterTag = (model.processFilterTag == tag) ? nil : tag
+                    }
+                }
+                Spacer()
+                Text("\(model.filteredProcesses.count)개 표시")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+
+            Divider()
+
+            List(model.filteredProcesses) { proc in
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(proc.displayName)
+                                .font(.system(size: 13, weight: .medium))
+                                .lineLimit(1)
+                            if let tag = proc.tag {
+                                Text(tag.rawValue)
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.secondary.opacity(0.14))
+                                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                            }
+                            if proc.isProtected {
+                                Image(systemName: "lock.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Text("PID \(proc.pid) · \(proc.command)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer(minLength: 10)
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text(Formatters.percent(proc.cpuPercent))
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(proc.cpuPercent >= 50 ? .orange : .primary)
+                        Text("CPU")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(width: 58, alignment: .trailing)
+
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text(Formatters.bytes(proc.memoryBytes))
+                            .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        Text("RAM")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(width: 70, alignment: .trailing)
+
+                    Button("종료") {
+                        terminateCandidate = proc
+                    }
+                    .controlSize(.small)
+                    .disabled(proc.isProtected)
+                    .help(proc.isProtected ? "macOS 보호 프로세스 및 MacCare 자신은 종료할 수 없습니다." : "정상 종료(SIGTERM) 요청")
+                }
+                .padding(.vertical, 2)
+            }
+            .listStyle(.inset)
+        }
+    }
+
+    // MARK: - Cleanup Tab
+
+    private var cleanupTab: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("디스크 최적화")
+                        .font(.title3.weight(.semibold))
+                    if let date = model.lastScanDate {
+                        Text("마지막 스캔: \(Formatters.daysAgo(date)) · 모든 삭제는 휴지통 이동 기본")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("스캔은 읽기 전용(Dry-Run)입니다. 선택 후 실행해야 이동됩니다.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if model.isScanning {
+                    ProgressView()
+                        .controlSize(.small)
+                    Button("중단") {
+                        model.cancelScan()
+                    }
+                    .controlSize(.small)
+                } else {
+                    Button(model.lastScanDate == nil ? "디스크 스캔" : "다시 스캔") {
+                        model.startCleanupScan()
+                    }
+                    .controlSize(.small)
+                    .keyboardShortcut("r", modifiers: .command)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            if model.isScanning && !model.scanPhase.isEmpty {
+                HStack {
+                    Text(model.scanPhase)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+            }
+
+            Divider()
+
+            if model.cleanupItems.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "internaldrive")
+                        .font(.system(size: 34))
+                        .foregroundStyle(.secondary)
+                    Text(model.isScanning ? "디스크를 분석하고 있습니다…" : (model.lastScanDate == nil ? "먼저 [디스크 스캔]을 눌러 정리 후보를 확인하세요." : "정리할 큰 캐시나 오래된 항목을 찾지 못했습니다."))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    if model.lastScanDate == nil && !model.isScanning {
+                        Button("지금 스캔 시작") {
+                            model.startCleanupScan()
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        ForEach(CleanupCategory.allCases) { category in
+                            let rows = model.items(in: category)
+                            if !rows.isEmpty {
+                                cleanupCategorySection(category, rows: rows)
+                            }
+                        }
+
+                        if !model.cleanupResults.isEmpty {
+                            panelBox {
+                                Text("최근 실행 결과")
+                                    .font(.subheadline.weight(.semibold))
+                                ForEach(Array(model.cleanupResults.enumerated()), id: \.offset) { _, result in
+                                    HStack(spacing: 8) {
+                                        Image(systemName: result.succeeded ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                                            .foregroundStyle(result.succeeded ? .green : .red)
+                                        Text(result.item.name)
+                                            .font(.caption.weight(.medium))
+                                        Spacer()
+                                        Text(result.message)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+
+                Divider()
+                HStack(spacing: 10) {
+                    Button("안전 항목만 선택") {
+                        model.selectSafeRecommended()
+                    }
+                    .controlSize(.small)
+                    Button("선택 해제") {
+                        model.clearSelection()
+                    }
+                    .controlSize(.small)
+                    Spacer()
+                    Text("선택: \(model.selectedCleanupItems.count)개 · \(Formatters.bytes(model.selectedCleanupBytes))")
+                        .font(.caption.weight(.medium).monospacedDigit())
+                    Button(model.selectedHasDestructive ? "선택 항목 정리 실행" : "휴지통으로 이동") {
+                        showCleanupConfirm = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.selectedCleanupItems.isEmpty || model.isCleaning)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+            }
+        }
+    }
+
+    private func cleanupCategorySection(_ category: CleanupCategory, rows: [CleanupItem]) -> some View {
+        let catBytes = rows.reduce(UInt64(0)) { $0 &+ $1.sizeBytes }
+        return panelBox {
+            HStack {
+                Label(category.title, systemImage: category.symbolName)
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text("\(rows.count)개 · \(Formatters.bytes(catBytes))")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Text(category.subtitle)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            Divider()
+
+            VStack(spacing: 8) {
+                ForEach(rows) { item in
+                    HStack(alignment: .top, spacing: 10) {
+                        Toggle("", isOn: Binding(
+                            get: { model.selectedCleanupIDs.contains(item.id) },
+                            set: { _ in model.toggleSelection(for: item.id) }
+                        ))
+                        .toggleStyle(.checkbox)
+                        .labelsHidden()
+                        .padding(.top, 2)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(item.name)
+                                    .font(.caption.weight(.medium))
+                                Text(item.risk.label)
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(riskColor(item.risk).opacity(0.16))
+                                    .foregroundStyle(riskColor(item.risk))
+                                    .clipShape(Capsule())
+                            }
+                            Text(item.note)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                Text(Formatters.shortPath(item.path, homeDirectory: NSHomeDirectory()))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                if let mod = item.lastModified {
+                                    Text("· 수정 \(Formatters.daysAgo(mod))")
+                                }
+                            }
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                        }
+                        Spacer(minLength: 8)
+                        Text(Formatters.bytes(item.sizeBytes))
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .frame(width: 68, alignment: .trailing)
+
+                        if item.action == .trashPath {
+                            Button {
+                                model.revealInFinder(item.path)
+                            } label: {
+                                Image(systemName: "folder")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Finder에서 열기")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Settings Tab
+
+    private var settingsTab: some View {
+        Form {
+            Section("메뉴바 및 모니터링") {
+                Picker("메뉴바 표시", selection: $model.settings.menuBarStyle) {
+                    ForEach(MenuBarDisplayStyle.allCases) { style in
+                        Text(style.rawValue).tag(style)
+                    }
+                }
+                Picker("갱신 주기", selection: $model.settings.refreshIntervalSeconds) {
+                    Text("1초 (빠름)").tag(1.0)
+                    Text("2초 (권장)").tag(2.0)
+                    Text("5초 (저전력)").tag(5.0)
+                }
+                Toggle(
+                    "로그인 시 자동 실행",
+                    isOn: Binding(
+                        get: { model.launchAtLoginEnabled },
+                        set: { model.setLaunchAtLogin($0) }
+                    )
+                )
+                .disabled(!model.launchAtLoginAvailable)
+                if !model.launchAtLoginNote.isEmpty {
+                    Text(model.launchAtLoginNote)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section("디스크 스캔 기준") {
+                Stepper(
+                    "오래된 항목 기준: \(model.settings.staleDaysThreshold)일",
+                    value: $model.settings.staleDaysThreshold,
+                    in: 7...180,
+                    step: 7
+                )
+                Stepper(
+                    "대용량 다운로드 기준: \(model.settings.largeDownloadMBThreshold) MB",
+                    value: $model.settings.largeDownloadMBThreshold,
+                    in: 50...2000,
+                    step: 50
+                )
+            }
+
+            Section("오래된 node_modules 탐색 폴더") {
+                ForEach(model.settings.devScanRoots, id: \.self) { root in
+                    HStack {
+                        Text(Formatters.shortPath(root, homeDirectory: NSHomeDirectory()))
+                            .font(.caption)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        Button("제거") {
+                            model.removeScanRoot(path: root)
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    }
+                }
+                Button("폴더 추가…") {
+                    model.chooseAndAddScanRoot()
+                }
+                .controlSize(.small)
+            }
+
+            Section {
+                HStack {
+                    Button("기본 설정으로 복원") {
+                        model.resetDefaults()
+                    }
+                    Spacer()
+                    Button("MacCare 종료") {
+                        NSApp.terminate(nil)
+                    }
+                    .foregroundStyle(.red)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .padding(.vertical, 6)
+    }
+
+    // MARK: - Helpers
+
+    private func panelBox<Content: View>(stroke: Color = Color.secondary.opacity(0.2), @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            content()
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(stroke, lineWidth: 1)
+        )
+    }
+
+    private func statMini(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(title)
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.caption.weight(.medium).monospacedDigit())
+        }
+    }
+
+    private func tagChip(label: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.caption2.weight(.medium))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(selected ? Color.accentColor.opacity(0.2) : Color.secondary.opacity(0.1))
+                .foregroundStyle(selected ? Color.accentColor : Color.primary)
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.borderless)
+    }
+
+    private func riskColor(_ risk: CleanupRiskLevel) -> Color {
+        switch risk {
+        case .safe: return .green
+        case .review: return .orange
+        case .destructive: return .red
+        }
+    }
+}

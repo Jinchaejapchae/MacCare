@@ -1,0 +1,32 @@
+name: macOS Build & Test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build MacCare.app bundle
+        run: |
+          bash scripts/build-app.sh --no-install
+          tar -czf dist/MacCare.app.tar.gz -C dist MacCare.app
+
+      - name: Upload MacCare.app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MacCare-app
+          path: dist/MacCare.app.tar.gz
