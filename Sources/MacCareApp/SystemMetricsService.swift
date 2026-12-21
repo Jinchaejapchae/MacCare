@@ -5,7 +5,36 @@ import MacCareCore
 final class SystemMetricsService: @unchecked Sendable {
     private let lock = NSLock()
     private var previousCPUTicks: CPUTickSample?
+    private var previousSelfCPUTime: Double?
+    private var previousSelfWallTime: Double?
     private let selfPID: Int32 = getpid()
+
+    /// MacCare 자체의 전체 시스템 CPU 대비 사용률(%)을 실측한다.
+    func readSelfCPUPercent() -> Double {
+        var usage = rusage()
+        guard getrusage(RUSAGE_SELF, &usage) == 0 else { return 0 }
+        let userSec = Double(usage.ru_utime.tv_sec) + Double(usage.ru_utime.tv_usec) / 1_000_000.0
+        let sysSec = Double(usage.ru_stime.tv_sec) + Double(usage.ru_stime.tv_usec) / 1_000_000.0
+        let cpuNow = userSec + sysSec
+        let wallNow = ProcessInfo.processInfo.systemUptime
+        let cores = Double(max(1, ProcessInfo.processInfo.processorCount))
+
+        lock.lock()
+        defer {
+            previousSelfCPUTime = cpuNow
+            previousSelfWallTime = wallNow
+            lock.unlock()
+        }
+
+        guard let prevCPU = previousSelfCPUTime,
+              let prevWall = previousSelfWallTime,
+              wallNow > prevWall,
+              cpuNow >= prevCPU else {
+            return 0
+        }
+        let pct = ((cpuNow - prevCPU) / (wallNow - prevWall)) / cores * 100.0
+        return min(100, max(0, pct))
+    }
 
     func readHardwareInfo() -> SystemHardwareInfo {
         let model = sysctlString("hw.model") ?? "Mac"

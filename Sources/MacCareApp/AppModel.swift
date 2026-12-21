@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import AppKit
 import ServiceManagement
+import UserNotifications
 import MacCareCore
 
 enum DashboardTab: String, CaseIterable, Identifiable {
@@ -54,12 +55,25 @@ final class AppModel: ObservableObject {
     @Published var forceTerminateCandidate: ProcessItem? = nil
     @Published var showCleanupConfirm: Bool = false
 
+    // 저부하 자동 감지 & 우선순위 승인 제안 상태
+    @Published var selfCPUPercent: Double = 0
+    @Published var autoCandidates: [AutoCleanupCandidate] = []
+    @Published var autoMonitorStatus: String = "저부하 대기 중"
+    @Published var lastAutoCheckDate: Date? = nil
+    @Published var isAutoChecking: Bool = false
+    @Published var showAutoCleanConfirm: Bool = false
+    @Published var autoCleanP1Only: Bool = false
+
     @Published var activeTab: DashboardTab = .overview
     @Published var settings: AppSettings {
         didSet {
             saveSettings()
             if oldValue.refreshIntervalSeconds != settings.refreshIntervalSeconds {
                 restartTimer()
+            }
+            if oldValue.autoMonitorEnabled != settings.autoMonitorEnabled ||
+                oldValue.autoMonitorIntervalMinutes != settings.autoMonitorIntervalMinutes {
+                restartAutoMonitorTimer()
             }
         }
     }
@@ -73,12 +87,15 @@ final class AppModel: ObservableObject {
     private let actionService = ActionService()
 
     private var timer: Timer?
+    private var autoMonitorTimer: Timer?
     private var scanTask: Task<Void, Never>?
     private var activeScanID: UUID? = nil
     private var isCollectingMetrics = false
     private var isDashboardVisible = false
+    private var snoozedAutoPaths: [String: Date] = [:]
     private let maxHistoryCount = 60
     private let settingsKey = "MacCare.AppSettings.v1"
+    private let snoozeKey = "MacCare.SnoozedAutoPaths.v1"
 
     init() {
         let home = NSHomeDirectory()
@@ -87,6 +104,11 @@ final class AppModel: ObservableObject {
             self.settings = decoded
         } else {
             self.settings = AppSettings.defaultSettings(homeDirectory: home)
+        }
+        if let snoozeData = UserDefaults.standard.data(forKey: snoozeKey),
+           let decodedSnooze = try? JSONDecoder().decode([String: Date].self, from: snoozeData) {
+            let now = Date()
+            self.snoozedAutoPaths = decodedSnooze.filter { $0.value > now }
         }
 
         self.hardware = metricsService.readHardwareInfo()
@@ -177,11 +199,16 @@ final class AppModel: ObservableObject {
 
         let service = metricsService
         Task { [weak self] in
-            let (snap, procs) = await Task.detached(priority: .utility) {
-                (service.collectSnapshot(), includeProcesses ? service.readProcesses(limit: 120) : nil)
+            let (snap, procs, selfCPU) = await Task.detached(priority: .utility) {
+                (
+                    service.collectSnapshot(),
+                    includeProcesses ? service.readProcesses(limit: 120) : nil,
+                    service.readSelfCPUPercent()
+                )
             }.value
             guard let self else { return }
             self.snapshot = snap
+            self.selfCPUPercent = selfCPU
             self.appendHistory(cpu: snap.cpu.totalPercent, ram: snap.memory.usedPercent)
             if let procs {
                 self.processes = procs
@@ -388,13 +415,176 @@ final class AppModel: ObservableObject {
         statusBanner = "설정을 기본값으로 되돌렸습니다."
     }
 
+    // MARK: - Low-Overhead Auto Monitor (Ask Before Trash)
+
+    var autoP1Candidates: [AutoCleanupCandidate] {
+        autoCandidates.filter { $0.priority == .p1 }
+    }
+
+    var autoProposalTotalBytes: UInt64 {
+        autoCandidates.reduce(0) { $0 &+ $1.item.sizeBytes }
+    }
+
+    var autoProposalPendingTargets: [CleanupItem] {
+        let pool = autoCleanP1Only ? autoP1Candidates : autoCandidates
+        return pool.map { $0.item }
+    }
+
+    func priorityInfo(for item: CleanupItem) -> (priority: CleanupPriority, reason: String) {
+        AutoCleanPolicy.classifyPriority(for: item, diskUsedPercent: snapshot.disk.usedPercent)
+    }
+
+    func runAutoMonitorCheck(manual: Bool = false) {
+        guard !isAutoChecking, !isScanning, !isCleaning else { return }
+
+        if !manual {
+            let gate = AutoCleanPolicy.shouldRunBackgroundScan(
+                currentCPUPercent: snapshot.cpu.totalPercent,
+                memoryPressure: snapshot.memory.pressure,
+                settings: settings
+            )
+            guard gate.allowed else {
+                autoMonitorStatus = gate.reason
+                return
+            }
+        }
+
+        isAutoChecking = true
+        autoMonitorStatus = "저부하 감지 중…"
+        let currentSettings = settings
+        let diskUsed = snapshot.disk.usedPercent
+        let snoozed = snoozedAutoPaths
+        let home = NSHomeDirectory()
+        let metrics = metricsService
+        let scanner = scannerService
+        let previousIDs = Set(autoCandidates.map { $0.id })
+
+        Task { [weak self] in
+            let (found, selfCPU) = await Task.detached(priority: .background) {
+                let procCommands = metrics.readProcesses(limit: 120).map { $0.command }
+                let candidates = scanner.scanAutoSafeCandidates(
+                    settings: currentSettings,
+                    activeProcessCommands: procCommands,
+                    diskUsedPercent: diskUsed,
+                    snoozedPaths: snoozed,
+                    homeDirectory: home,
+                    timeBudgetSeconds: 1.5
+                )
+                return (candidates, metrics.readSelfCPUPercent())
+            }.value
+
+            guard let self else { return }
+            self.isAutoChecking = false
+            self.selfCPUPercent = selfCPU
+            self.lastAutoCheckDate = Date()
+            self.autoCandidates = found
+
+            if found.isEmpty {
+                self.autoMonitorStatus = manual
+                    ? "지금 정리할 비활성 안전 캐시가 없습니다."
+                    : "저부하 대기 중 · 제안 항목 없음"
+            } else {
+                let p1Count = found.filter { $0.priority == .p1 }.count
+                let totalText = Formatters.bytes(found.reduce(0) { $0 &+ $1.item.sizeBytes })
+                self.autoMonitorStatus = "승인 대기: \(found.count)개 (P1 \(p1Count)개) · \(totalText)"
+                let hasNew = found.contains { !previousIDs.contains($0.id) }
+                if hasNew || manual {
+                    self.postAutoCleanNotification(candidates: found)
+                }
+            }
+        }
+    }
+
+    func requestAutoCleanConfirm(p1Only: Bool) {
+        let targets = p1Only ? autoP1Candidates : autoCandidates
+        guard !targets.isEmpty else { return }
+        autoCleanP1Only = p1Only
+        showAutoCleanConfirm = true
+    }
+
+    func executeApprovedAutoClean() {
+        let targets = autoProposalPendingTargets
+        guard !targets.isEmpty, !isCleaning else { return }
+
+        isCleaning = true
+        statusBanner = "승인한 안전 캐시 \(targets.count)개 휴지통으로 이동 중…"
+        let service = actionService
+        let home = NSHomeDirectory()
+
+        Task { [weak self] in
+            let results = await Task.detached(priority: .userInitiated) {
+                service.executeCleanup(items: targets, homeDirectory: home)
+            }.value
+            guard let self else { return }
+            self.cleanupResults = results
+            let succeededIDs = Set(results.filter { $0.succeeded }.map { $0.item.id })
+            let freed = results.filter { $0.succeeded }.reduce(UInt64(0)) { $0 &+ $1.freedBytes }
+            let failedCount = results.filter { !$0.succeeded }.count
+
+            self.autoCandidates.removeAll { succeededIDs.contains($0.id) }
+            self.cleanupItems.removeAll { succeededIDs.contains($0.id) }
+            self.selectedCleanupIDs.subtract(succeededIDs)
+            self.isCleaning = false
+
+            if failedCount == 0 {
+                self.statusBanner = "자동 제안 정리 완료: \(succeededIDs.count)개 · 약 \(Formatters.bytes(freed)) 휴지통 이동"
+            } else {
+                self.statusBanner = "자동 제안 정리 부분 완료: 성공 \(succeededIDs.count)개 (\(Formatters.bytes(freed))), 실패 \(failedCount)개"
+            }
+            self.autoMonitorStatus = self.autoCandidates.isEmpty ? "저부하 대기 중 · 정리 완료" : "남은 승인 대기: \(self.autoCandidates.count)개"
+            self.refreshNow(includeProcesses: false)
+        }
+    }
+
+    func snoozeAutoProposal(hours: Double = 6.0) {
+        let until = Date().addingTimeInterval(hours * 3_600.0)
+        for candidate in autoCandidates {
+            let key = CleanupSafety.standardize(candidate.item.path).lowercased()
+            snoozedAutoPaths[key] = until
+        }
+        saveSnoozedPaths()
+        autoCandidates = []
+        autoMonitorStatus = "제안을 \(Int(hours))시간 동안 보류했습니다."
+    }
+
+    private func postAutoCleanNotification(candidates: [AutoCleanupCandidate]) {
+        guard settings.autoMonitorNotifications else { return }
+        // .app 번들 외부에서 직접 바이너리를 실행할 때 UNUserNotificationCenter 예외 방지
+        guard Bundle.main.bundleURL.pathExtension == "app", Bundle.main.bundleIdentifier != nil else {
+            return
+        }
+        let center = UNUserNotificationCenter.current()
+        let p1Count = candidates.filter { $0.priority == .p1 }.count
+        let total = Formatters.bytes(candidates.reduce(0) { $0 &+ $1.item.sizeBytes })
+
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "MacCare 정리 제안 (\(candidates.count)개 · \(total))"
+            if p1Count > 0 {
+                content.body = "우선순위 P1 \(p1Count)개 포함 · 작업 중이지 않은 안전 캐시입니다. MacCare에서 확인 후 휴지통으로 이동하세요."
+            } else {
+                content.body = "작업 중이지 않은 안전 캐시를 찾았습니다. MacCare에서 우선순위를 확인하고 승인하세요."
+            }
+            let request = UNNotificationRequest(
+                identifier: "MacCare.AutoProposal",
+                content: content,
+                trigger: nil
+            )
+            center.add(request, withCompletionHandler: nil)
+        }
+    }
+
     private func warmUpAndStart() {
-        // 첫 CPU 샘플은 틱 기준점을 저장하고, 0.35초 뒤 실제 %를 즉시 계산한다.
+        // 첫 CPU 샘플과 자가 부하 기준점을 저장하고, 0.35초 뒤 실제 %를 즉시 계산한다.
         _ = metricsService.collectSnapshot()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+        _ = metricsService.readSelfCPUPercent()
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
             self?.refreshNow(includeProcesses: true)
         }
         restartTimer()
+        restartAutoMonitorTimer()
     }
 
     private func restartTimer() {
@@ -407,6 +597,23 @@ final class AppModel: ObservableObject {
             }
         }
         timer?.tolerance = interval * 0.2
+    }
+
+    private func restartAutoMonitorTimer() {
+        autoMonitorTimer?.invalidate()
+        guard settings.autoMonitorEnabled else {
+            autoMonitorStatus = "자동 감지 꺼짐"
+            return
+        }
+        autoMonitorStatus = "저부하 대기 중 (\(settings.autoMonitorIntervalMinutes)분 주기)"
+        let interval = Double(max(5, min(120, settings.autoMonitorIntervalMinutes))) * 60.0
+        autoMonitorTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.runAutoMonitorCheck(manual: false)
+            }
+        }
+        // 시스템 전력/타이머 통합을 허용해 유휴 CPU 점유를 최소화한다.
+        autoMonitorTimer?.tolerance = interval * 0.25
     }
 
     private func appendHistory(cpu: Double, ram: Double) {
@@ -423,6 +630,15 @@ final class AppModel: ObservableObject {
     private func saveSettings() {
         if let data = try? JSONEncoder().encode(settings) {
             UserDefaults.standard.set(data, forKey: settingsKey)
+        }
+    }
+
+    private func saveSnoozedPaths() {
+        let now = Date()
+        let pruned = snoozedAutoPaths.filter { $0.value > now }
+        snoozedAutoPaths = pruned
+        if let data = try? JSONEncoder().encode(pruned) {
+            UserDefaults.standard.set(data, forKey: snoozeKey)
         }
     }
 }

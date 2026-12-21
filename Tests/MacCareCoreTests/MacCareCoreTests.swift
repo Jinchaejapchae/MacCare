@@ -230,4 +230,126 @@ final class MacCareCoreTests: XCTestCase {
             fileName: "video.mp4"
         ))
     }
+
+    func testAutoCleanPolicyThrottlingAndActiveTools() {
+        let settings = AppSettings.defaultSettings(homeDirectory: "/Users/me")
+        XCTAssertTrue(AutoCleanPolicy.shouldRunBackgroundScan(currentCPUPercent: 20, memoryPressure: .normal, settings: settings).allowed)
+        XCTAssertFalse(AutoCleanPolicy.shouldRunBackgroundScan(currentCPUPercent: 60, memoryPressure: .normal, settings: settings).allowed)
+        XCTAssertFalse(AutoCleanPolicy.shouldRunBackgroundScan(currentCPUPercent: 15, memoryPressure: .critical, settings: settings).allowed)
+
+        let active = AutoCleanPolicy.activeRuleIDs(fromProcessCommands: [
+            "/opt/homebrew/bin/node /Users/me/app/server.js",
+            "/Applications/Xcode.app/Contents/MacOS/Xcode"
+        ])
+        XCTAssertTrue(active.contains("dev-npm"))
+        XCTAssertTrue(active.contains("dev-xcode-derived"))
+        XCTAssertTrue(active.contains("dev-spm"))
+        XCTAssertFalse(active.contains("dev-pip"))
+        XCTAssertFalse(active.contains("dev-cargo"))
+    }
+
+    func testAutoCleanPolicyPriorityAndFiltering() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let oldDate = now.addingTimeInterval(-48 * 3_600)
+        let recentDate = now.addingTimeInterval(-2 * 3_600)
+        let settings = AppSettings.defaultSettings(homeDirectory: "/Users/me")
+
+        let bigBrew = CleanupItem(
+            id: "dev-homebrew::/Users/me/Library/Caches/Homebrew",
+            category: .developerCaches,
+            name: "Homebrew",
+            path: "/Users/me/Library/Caches/Homebrew",
+            sizeBytes: 700_000_000,
+            lastModified: oldDate,
+            note: "",
+            risk: .safe,
+            action: .trashPath,
+            recommendedSelected: true
+        )
+        let medPip = CleanupItem(
+            id: "dev-pip::/Users/me/Library/Caches/pip",
+            category: .developerCaches,
+            name: "pip",
+            path: "/Users/me/Library/Caches/pip",
+            sizeBytes: 180_000_000,
+            lastModified: oldDate,
+            note: "",
+            risk: .safe,
+            action: .trashPath,
+            recommendedSelected: true
+        )
+        let smallUv = CleanupItem(
+            id: "dev-uv::/Users/me/.cache/uv",
+            category: .developerCaches,
+            name: "uv",
+            path: "/Users/me/.cache/uv",
+            sizeBytes: 70_000_000,
+            lastModified: oldDate,
+            note: "",
+            risk: .safe,
+            action: .trashPath,
+            recommendedSelected: true
+        )
+        let activeNpm = CleanupItem(
+            id: "dev-npm::/Users/me/.npm/_cacache",
+            category: .developerCaches,
+            name: "npm",
+            path: "/Users/me/.npm/_cacache",
+            sizeBytes: 900_000_000,
+            lastModified: oldDate,
+            note: "",
+            risk: .safe,
+            action: .trashPath,
+            recommendedSelected: true
+        )
+        let recentCargo = CleanupItem(
+            id: "dev-cargo::/Users/me/.cargo/registry/cache",
+            category: .developerCaches,
+            name: "cargo",
+            path: "/Users/me/.cargo/registry/cache",
+            sizeBytes: 600_000_000,
+            lastModified: recentDate,
+            note: "",
+            risk: .safe,
+            action: .trashPath,
+            recommendedSelected: true
+        )
+        let aiModel = CleanupItem(
+            id: "ai-hf-hub::/Users/me/.cache/huggingface/hub/foo",
+            category: .localAIModels,
+            name: "HF Model",
+            path: "/Users/me/.cache/huggingface/hub/foo",
+            sizeBytes: 5_000_000_000,
+            lastModified: oldDate,
+            note: "",
+            risk: .review,
+            action: .trashPath,
+            recommendedSelected: false
+        )
+
+        let proposal = AutoCleanPolicy.buildProposal(
+            candidates: [smallUv, medPip, aiModel, recentCargo, activeNpm, bigBrew],
+            activeRuleIDs: ["dev-npm"],
+            snoozedPaths: ["/users/me/library/caches/pip": now.addingTimeInterval(3_600)],
+            now: now,
+            settings: settings,
+            diskUsedPercent: 60
+        )
+
+        XCTAssertEqual(proposal.map { $0.item.name }, ["Homebrew", "uv"])
+        XCTAssertEqual(proposal[0].priority, .p1)
+        XCTAssertEqual(proposal[1].priority, .p3)
+
+        // 디스크 82% 사용 시 180MB 안전 캐시는 P1로 승격
+        let elevated = AutoCleanPolicy.classifyPriority(for: medPip, diskUsedPercent: 82)
+        XCTAssertEqual(elevated.priority, .p1)
+    }
+
+    func testAppSettingsBackwardsCompatibleDecode() throws {
+        let oldJSON = #"{"refreshIntervalSeconds":2,"menuBarStyle":"CPU + RAM","staleDaysThreshold":30,"largeDownloadMBThreshold":100,"devScanRoots":[],"alertCPUThreshold":85,"alertRAMThreshold":85}"#
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(oldJSON.utf8))
+        XCTAssertTrue(decoded.autoMonitorEnabled)
+        XCTAssertEqual(decoded.autoMonitorIntervalMinutes, 15)
+        XCTAssertEqual(decoded.autoMonitorGraceHours, 24)
+    }
 }

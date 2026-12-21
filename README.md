@@ -15,7 +15,7 @@
    - 메뉴바 표시 형식 전환 (`CPU + RAM` / `CPU만` / `RAM만` / `아이콘만`)
 
 2. **통합 대시보드 (단일 창 4탭)**
-   - **현황**: CPU 사용자/시스템/Load Average, RAM/스왑 추이, APFS 제거 가능 공간, 버벅임 경고 힌트
+   - **현황**: CPU 사용자/시스템/Load Average, RAM/스왑 추이, APFS 제거 가능 공간, **MacCare 자가 CPU 실측 배지(`getrusage`)**, **우선순위(`P1`/`P2`/`P3`) 자동 감지 정리 제안 카드**, 버벅임 경고 힌트
    - **프로세스**: CPU 순 / RAM 순 정렬, 검색, 태그 필터(`AI` / `DEV` / `WEB` / `SYS`), 확인 후 `SIGTERM` (2차 확인 시 `SIGKILL`)
    - **디스크 최적화**:
      - 앱 삭제 잔여물 (삭제된 앱의 `Application Support`, `Caches`, `Preferences`, `Logs`, `Saved Application State`, `WebKit`, `HTTPStorages`, `Containers`, `Group Containers`, `LaunchAgents`, `Application Scripts` — 리버스 도메인 기준 보수적 탐지, 수동 확인 후 선택)
@@ -25,7 +25,7 @@
      - 로컬 AI 모델 캐시 (HuggingFace, Ollama, LM Studio, PyTorch — 절대 자동 선택 안 함)
      - 다운로드(설치 파일 `.dmg`/`.pkg`/`.xip`/`.mpkg` · 대용량 · 오래된 파일) · 휴지통 비우기(복구 불가 별도 확인)
      - Docker 미사용 빌드 캐시 / 이미지 조회 및 정리(별도 확인)
-   - **설정**: 메뉴바 표시, 갱신 주기(1초/2초/5초), 로그인 시 자동 실행(`SMAppService`), 오래된 항목 기준 일수, 대용량 다운로드 기준 MB, `node_modules` 탐색 폴더 관리
+   - **설정**: 메뉴바 표시, 갱신 주기(1초/2초/5초), 로그인 시 자동 실행(`SMAppService`), **저부하 자동 감지(10~60분 주기 · QoS `.background` · CPU 45%+ 건너뜀 · 작업 중 도구 및 24시간 내 수정 보호 · 승인 전 삭제 금지 · 알림/보류)**, 오래된 항목 기준 일수, 대용량 다운로드 기준 MB, `node_modules` 탐색 폴더 관리
 
 ## 맥북에서 1-Step 설치 및 실행
 

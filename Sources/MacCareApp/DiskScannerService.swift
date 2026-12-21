@@ -403,7 +403,11 @@ final class DiskScannerService: @unchecked Sendable {
         return UInt64(max(0, values?.totalFileAllocatedSize ?? values?.fileAllocatedSize ?? values?.fileSize ?? 0))
     }
 
-    private func directorySize(atPath path: String) -> UInt64 {
+    private func directorySize(
+        atPath path: String,
+        hardLimit: Int = 180_000,
+        deadline: Date? = nil
+    ) -> UInt64 {
         let rootURL = URL(fileURLWithPath: path)
         let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey]
         guard let enumerator = fileManager.enumerator(
@@ -417,10 +421,10 @@ final class DiskScannerService: @unchecked Sendable {
 
         var total: UInt64 = 0
         var inspected = 0
-        let hardLimit = 180_000
 
         while let url = enumerator.nextObject() as? URL {
             if Task.isCancelled { break }
+            if let deadline, Date() >= deadline { break }
             inspected += 1
             if inspected > hardLimit { break }
             guard let values = try? url.resourceValues(forKeys: Set(keys)),
@@ -432,6 +436,74 @@ final class DiskScannerService: @unchecked Sendable {
             total &+= UInt64(max(0, bytes))
         }
         return total
+    }
+
+    /// 리소스 1% 미만 목표의 초저부하 자동 감지 스캔.
+    /// 오직 안전한 개발자 캐시(recreatable) 중 작업 중이지 않고 유예 시간이 지난 항목만 후보로 반환한다.
+    func scanAutoSafeCandidates(
+        settings: AppSettings,
+        activeProcessCommands: [String],
+        diskUsedPercent: Double,
+        snoozedPaths: [String: Date],
+        homeDirectory: String = NSHomeDirectory(),
+        timeBudgetSeconds: TimeInterval = 1.5
+    ) -> [AutoCleanupCandidate] {
+        let now = Date()
+        let deadline = now.addingTimeInterval(timeBudgetSeconds)
+        let activeRuleIDs = AutoCleanPolicy.activeRuleIDs(fromProcessCommands: activeProcessCommands)
+        let minBytes = UInt64(max(10, settings.autoMonitorMinSizeMB)) * 1_000_000
+
+        var candidates: [CleanupItem] = []
+        for rule in AutoCleanPolicy.autoSafeRules {
+            if Task.isCancelled || Date() >= deadline { break }
+            if activeRuleIDs.contains(rule.id) { continue }
+
+            let fullPath = (homeDirectory as NSString).appendingPathComponent(rule.relativePath)
+            guard fileManager.fileExists(atPath: fullPath) else { continue }
+            guard CleanupSafety.validateTrashTarget(
+                path: fullPath,
+                homeDirectory: homeDirectory,
+                resolvedPath: URL(fileURLWithPath: fullPath).resolvingSymlinksInPath().path
+            ).isAllowed else {
+                continue
+            }
+
+            let modDate = modificationDate(atPath: fullPath)
+            guard AutoCleanPolicy.isPastGracePeriod(
+                lastModified: modDate,
+                now: now,
+                graceHours: settings.autoMonitorGraceHours
+            ) else {
+                continue
+            }
+
+            let size = directorySize(atPath: fullPath, hardLimit: 20_000, deadline: deadline)
+            guard size >= minBytes else { continue }
+
+            candidates.append(
+                CleanupItem(
+                    id: "\(rule.id)::\(fullPath)",
+                    category: rule.category,
+                    name: rule.name,
+                    path: fullPath,
+                    sizeBytes: size,
+                    lastModified: modDate,
+                    note: rule.note,
+                    risk: rule.risk,
+                    action: .trashPath,
+                    recommendedSelected: true
+                )
+            )
+        }
+
+        return AutoCleanPolicy.buildProposal(
+            candidates: candidates,
+            activeRuleIDs: activeRuleIDs,
+            snoozedPaths: snoozedPaths,
+            now: now,
+            settings: settings,
+            diskUsedPercent: diskUsedPercent
+        )
     }
 
     private func scanAppLeftovers(homeDirectory: String) -> [CleanupItem] {

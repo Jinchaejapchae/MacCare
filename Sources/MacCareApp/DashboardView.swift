@@ -139,6 +139,22 @@ struct DashboardView: View {
             let total = Formatters.bytes(model.selectedCleanupBytes)
             Text("선택된 \(count)개 항목 (약 \(total)).\n휴지통 이동 항목은 휴지통에서 복구할 수 있으며, 휴지통 비우기 및 Docker prune은 즉시 삭제됩니다.")
         }
+        .confirmationDialog(
+            model.autoCleanP1Only
+                ? "우선순위 P1 항목만 휴지통으로 이동할까요?"
+                : "제안된 안전 캐시를 모두 휴지통으로 이동할까요?",
+            isPresented: $model.showAutoCleanConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("휴지통으로 이동", role: .destructive) {
+                model.executeApprovedAutoClean()
+            }
+            Button("취소", role: .cancel) {}
+        } message: {
+            let targets = model.autoProposalPendingTargets
+            let total = Formatters.bytes(targets.reduce(0) { $0 &+ $1.sizeBytes })
+            Text("승인 대상 \(targets.count)개 (약 \(total)).\n작업 중인 앱·기본 시스템·AI 모델은 제외되었으며 휴지통에서 복구할 수 있습니다.")
+        }
     }
 
     // MARK: - Overview Tab
@@ -155,12 +171,88 @@ struct DashboardView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(model.selfCPUPercent < 1.0 ? Color.green : Color.orange)
+                            .frame(width: 6, height: 6)
+                        Text(String(format: "MacCare %.2f%%", model.selfCPUPercent))
+                            .font(.caption2.weight(.medium).monospacedDigit())
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.secondary.opacity(0.1))
+                    .clipShape(Capsule())
+                    .help("MacCare 자체의 전체 시스템 CPU 대비 실측 점유율 (목표: 1% 미만)")
+
                     Button {
                         model.refreshNow(includeProcesses: true)
                     } label: {
                         Label("새로고침", systemImage: "arrow.clockwise")
                     }
                     .controlSize(.small)
+                }
+
+                // Prioritized Auto-Monitor Proposal Card
+                if !model.autoCandidates.isEmpty {
+                    panelBox(stroke: Color.accentColor.opacity(0.45)) {
+                        HStack {
+                            Label("자동 감지 정리 제안 (우선순위 순)", systemImage: "sparkles")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Text("\(model.autoCandidates.count)개 · \(Formatters.bytes(model.autoProposalTotalBytes))")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                        }
+                        Text("작업 중이지 않고 \(model.settings.autoMonitorGraceHours)시간 이상 수정 없는 안전 캐시만 추렸습니다. 승인 전에는 삭제하지 않습니다.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        VStack(spacing: 6) {
+                            ForEach(model.autoCandidates.prefix(6)) { candidate in
+                                HStack(spacing: 8) {
+                                    Text(candidate.priority.badge)
+                                        .font(.system(size: 10, weight: .bold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(priorityColor(candidate.priority).opacity(0.18))
+                                        .foregroundStyle(priorityColor(candidate.priority))
+                                        .clipShape(Capsule())
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(candidate.item.name)
+                                            .font(.caption.weight(.medium))
+                                        Text(candidate.reason)
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Text(Formatters.bytes(candidate.item.sizeBytes))
+                                        .font(.caption.weight(.semibold).monospacedDigit())
+                                }
+                            }
+                        }
+                        HStack(spacing: 8) {
+                            if !model.autoP1Candidates.isEmpty {
+                                Button("P1만 휴지통 이동 (\(model.autoP1Candidates.count)개)") {
+                                    model.requestAutoCleanConfirm(p1Only: true)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                            Button("전체 휴지통 이동") {
+                                model.requestAutoCleanConfirm(p1Only: false)
+                            }
+                            .controlSize(.small)
+                            Button("6시간 보류") {
+                                model.snoozeAutoProposal(hours: 6)
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                            Spacer()
+                            Button("디스크 탭에서 검토") {
+                                model.activeTab = .cleanup
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                        }
+                    }
                 }
 
                 // CPU & RAM panels
@@ -556,6 +648,14 @@ struct DashboardView: View {
                             HStack(spacing: 6) {
                                 Text(item.name)
                                     .font(.caption.weight(.medium))
+                                let pInfo = model.priorityInfo(for: item)
+                                Text(pInfo.priority.badge)
+                                    .font(.system(size: 9, weight: .bold))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(priorityColor(pInfo.priority).opacity(0.16))
+                                    .foregroundStyle(priorityColor(pInfo.priority))
+                                    .clipShape(Capsule())
                                 Text(item.risk.label)
                                     .font(.system(size: 9, weight: .semibold))
                                     .padding(.horizontal, 5)
@@ -627,6 +727,51 @@ struct DashboardView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+            }
+
+            Section("저부하 자동 감지 (승인 후 휴지통 이동)") {
+                Toggle("자동 감지 켜기 (리소스 1% 미만 목표)", isOn: $model.settings.autoMonitorEnabled)
+                Picker("감지 주기", selection: $model.settings.autoMonitorIntervalMinutes) {
+                    Text("10분").tag(10)
+                    Text("15분 (권장)").tag(15)
+                    Text("30분").tag(30)
+                    Text("60분").tag(60)
+                }
+                .disabled(!model.settings.autoMonitorEnabled)
+                Picker("작업 유예 시간 (최근 수정 보호)", selection: $model.settings.autoMonitorGraceHours) {
+                    Text("6시간").tag(6)
+                    Text("24시간 (권장)").tag(24)
+                    Text("72시간").tag(72)
+                }
+                .disabled(!model.settings.autoMonitorEnabled)
+                Stepper(
+                    "CPU 보호 임계치: \(Int(model.settings.autoMonitorMaxCPUPercent))% 이상 시 건너뜀",
+                    value: $model.settings.autoMonitorMaxCPUPercent,
+                    in: 20...85,
+                    step: 5
+                )
+                .disabled(!model.settings.autoMonitorEnabled)
+                Toggle("우선순위 정리 알림 보내기", isOn: $model.settings.autoMonitorNotifications)
+                    .disabled(!model.settings.autoMonitorEnabled)
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.autoMonitorStatus)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text(String(format: "MacCare 현재 자가 CPU 점유: %.2f%%", model.selfCPUPercent))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(model.isAutoChecking ? "감지 중…" : "지금 감지 테스트") {
+                        model.runAutoMonitorCheck(manual: true)
+                    }
+                    .controlSize(.small)
+                    .disabled(model.isAutoChecking)
+                }
+                Text("작업 중인 앱·기본 시스템·앱 잔여물·AI 모델은 자동 제안에서 제외되며, 항상 우선순위(P1/P2/P3)로 먼저 물어본 뒤 휴지통으로만 이동합니다.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
             Section("디스크 스캔 기준") {
@@ -727,6 +872,14 @@ struct DashboardView: View {
         case .safe: return .green
         case .review: return .orange
         case .destructive: return .red
+        }
+    }
+
+    private func priorityColor(_ priority: CleanupPriority) -> Color {
+        switch priority {
+        case .p1: return .red
+        case .p2: return .orange
+        case .p3: return .blue
         }
     }
 }

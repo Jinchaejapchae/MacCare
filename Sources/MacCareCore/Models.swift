@@ -381,6 +381,42 @@ public enum MenuBarDisplayStyle: String, CaseIterable, Identifiable, Codable, Se
     public var id: String { rawValue }
 }
 
+public enum CleanupPriority: Int, Comparable, Codable, Sendable {
+    case p1 = 1
+    case p2 = 2
+    case p3 = 3
+
+    public static func < (lhs: CleanupPriority, rhs: CleanupPriority) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    public var badge: String {
+        "P\(rawValue)"
+    }
+
+    public var label: String {
+        switch self {
+        case .p1: return "높음 · 즉시 권장"
+        case .p2: return "중간 · 여유 시 권장"
+        case .p3: return "낮음 · 참고"
+        }
+    }
+}
+
+public struct AutoCleanupCandidate: Identifiable, Equatable, Sendable {
+    public let item: CleanupItem
+    public let priority: CleanupPriority
+    public let reason: String
+
+    public var id: String { item.id }
+
+    public init(item: CleanupItem, priority: CleanupPriority, reason: String) {
+        self.item = item
+        self.priority = priority
+        self.reason = reason
+    }
+}
+
 public struct AppSettings: Codable, Equatable, Sendable {
     public var refreshIntervalSeconds: Double
     public var menuBarStyle: MenuBarDisplayStyle
@@ -390,6 +426,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var alertCPUThreshold: Double
     public var alertRAMThreshold: Double
 
+    // 저부하 자동 감지 설정 (승인 없이 절대 자동 삭제하지 않음)
+    public var autoMonitorEnabled: Bool
+    public var autoMonitorIntervalMinutes: Int
+    public var autoMonitorGraceHours: Int
+    public var autoMonitorMaxCPUPercent: Double
+    public var autoMonitorMinSizeMB: Int
+    public var autoMonitorNotifications: Bool
+
     public init(
         refreshIntervalSeconds: Double = 2.0,
         menuBarStyle: MenuBarDisplayStyle = .both,
@@ -397,7 +441,13 @@ public struct AppSettings: Codable, Equatable, Sendable {
         largeDownloadMBThreshold: Int = 100,
         devScanRoots: [String] = [],
         alertCPUThreshold: Double = 85,
-        alertRAMThreshold: Double = 85
+        alertRAMThreshold: Double = 85,
+        autoMonitorEnabled: Bool = true,
+        autoMonitorIntervalMinutes: Int = 15,
+        autoMonitorGraceHours: Int = 24,
+        autoMonitorMaxCPUPercent: Double = 45,
+        autoMonitorMinSizeMB: Int = 50,
+        autoMonitorNotifications: Bool = true
     ) {
         self.refreshIntervalSeconds = refreshIntervalSeconds
         self.menuBarStyle = menuBarStyle
@@ -406,6 +456,29 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.devScanRoots = devScanRoots
         self.alertCPUThreshold = alertCPUThreshold
         self.alertRAMThreshold = alertRAMThreshold
+        self.autoMonitorEnabled = autoMonitorEnabled
+        self.autoMonitorIntervalMinutes = autoMonitorIntervalMinutes
+        self.autoMonitorGraceHours = autoMonitorGraceHours
+        self.autoMonitorMaxCPUPercent = autoMonitorMaxCPUPercent
+        self.autoMonitorMinSizeMB = autoMonitorMinSizeMB
+        self.autoMonitorNotifications = autoMonitorNotifications
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        refreshIntervalSeconds = try c.decodeIfPresent(Double.self, forKey: .refreshIntervalSeconds) ?? 2.0
+        menuBarStyle = try c.decodeIfPresent(MenuBarDisplayStyle.self, forKey: .menuBarStyle) ?? .both
+        staleDaysThreshold = try c.decodeIfPresent(Int.self, forKey: .staleDaysThreshold) ?? 30
+        largeDownloadMBThreshold = try c.decodeIfPresent(Int.self, forKey: .largeDownloadMBThreshold) ?? 100
+        devScanRoots = try c.decodeIfPresent([String].self, forKey: .devScanRoots) ?? []
+        alertCPUThreshold = try c.decodeIfPresent(Double.self, forKey: .alertCPUThreshold) ?? 85
+        alertRAMThreshold = try c.decodeIfPresent(Double.self, forKey: .alertRAMThreshold) ?? 85
+        autoMonitorEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoMonitorEnabled) ?? true
+        autoMonitorIntervalMinutes = try c.decodeIfPresent(Int.self, forKey: .autoMonitorIntervalMinutes) ?? 15
+        autoMonitorGraceHours = try c.decodeIfPresent(Int.self, forKey: .autoMonitorGraceHours) ?? 24
+        autoMonitorMaxCPUPercent = try c.decodeIfPresent(Double.self, forKey: .autoMonitorMaxCPUPercent) ?? 45
+        autoMonitorMinSizeMB = try c.decodeIfPresent(Int.self, forKey: .autoMonitorMinSizeMB) ?? 50
+        autoMonitorNotifications = try c.decodeIfPresent(Bool.self, forKey: .autoMonitorNotifications) ?? true
     }
 
     public static func defaultSettings(homeDirectory: String) -> AppSettings {
@@ -421,7 +494,13 @@ public struct AppSettings: Codable, Equatable, Sendable {
                 (homeDirectory as NSString).appendingPathComponent("Desktop")
             ],
             alertCPUThreshold: 85,
-            alertRAMThreshold: 85
+            alertRAMThreshold: 85,
+            autoMonitorEnabled: true,
+            autoMonitorIntervalMinutes: 15,
+            autoMonitorGraceHours: 24,
+            autoMonitorMaxCPUPercent: 45,
+            autoMonitorMinSizeMB: 50,
+            autoMonitorNotifications: true
         )
     }
 }
