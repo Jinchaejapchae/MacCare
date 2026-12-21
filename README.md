@@ -67,4 +67,4 @@ bash -n scripts/install-mac.sh
 ## 현재 검증 상태
 
 - Linux 원격 개발 환경에서 작성되었으며, **macOS `swift build` / `swift test` / 실제 런타임 동작은 아직 미검증**입니다.
-- 저장소 푸시 후 GitHub Actions(`macos-14` runner) 또는 맥북에서 첫 빌드·테스트를 실행해 확인하세요.
+- 저장소 푸시 후 GitHub Actions(`macos-15` runner) 또는 맥북에서 첫 빌드·테스트를 실행해 확인하세요.
