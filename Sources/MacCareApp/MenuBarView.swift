@@ -5,7 +5,6 @@ import MacCareCore
 struct MenuBarView: View {
     @ObservedObject var model: AppModel
     @Environment(\.openWindow) private var openWindow
-    @State private var pendingTerminate: ProcessItem? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -27,22 +26,22 @@ struct MenuBarView: View {
         .confirmationDialog(
             "프로세스를 종료할까요?",
             isPresented: Binding(
-                get: { pendingTerminate != nil },
-                set: { if !$0 { pendingTerminate = nil } }
+                get: { model.popoverPendingTerminate != nil },
+                set: { if !$0 { model.popoverPendingTerminate = nil } }
             ),
             titleVisibility: .visible
         ) {
-            if let item = pendingTerminate {
+            if let item = model.popoverPendingTerminate {
                 Button("정상 종료 (SIGTERM)", role: .destructive) {
                     model.terminate(item, force: false)
-                    pendingTerminate = nil
+                    model.popoverPendingTerminate = nil
                 }
                 Button("취소", role: .cancel) {
-                    pendingTerminate = nil
+                    model.popoverPendingTerminate = nil
                 }
             }
         } message: {
-            if let item = pendingTerminate {
+            if let item = model.popoverPendingTerminate {
                 Text("\(item.displayName) (PID \(item.pid))\nCPU \(Formatters.percent(item.cpuPercent)) · RAM \(Formatters.bytes(item.memoryBytes))")
             }
         }
@@ -196,7 +195,7 @@ struct MenuBarView: View {
                             .foregroundStyle(.secondary)
                             .frame(width: 56, alignment: .trailing)
                         Button {
-                            pendingTerminate = proc
+                            model.popoverPendingTerminate = proc
                         } label: {
                             Image(systemName: proc.isProtected ? "lock.fill" : "xmark.circle")
                                 .font(.system(size: 11))

@@ -122,6 +122,9 @@ def main() -> int:
     for path in swift_files:
         text = path.read_text(encoding="utf-8")
         errors.extend(check_balanced_delimiters(path, text))
+        code_only = re.sub(r"//.*", "", text)
+        if re.search(r"@State\b", code_only):
+            errors.append(f"{path.relative_to(ROOT)}: avoid @State (macOS 27 CommandLineTools lacks SwiftUIMacros plugin); use @Published on ObservableObject")
         for sym, reason in banned_symbols.items():
             if sym in text:
                 errors.append(f"{path.relative_to(ROOT)}: forbidden symbol '{sym}' ({reason})")

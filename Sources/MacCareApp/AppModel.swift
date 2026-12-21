@@ -43,6 +43,13 @@ final class AppModel: ObservableObject {
     @Published var cleanupResults: [CleanupResult] = []
     @Published var statusBanner: String? = nil
 
+    // Dialog states stored on ObservableObject to avoid @State macro plugin requirement
+    // when building with macOS 27+ CommandLineTools (without full Xcode).
+    @Published var popoverPendingTerminate: ProcessItem? = nil
+    @Published var terminateCandidate: ProcessItem? = nil
+    @Published var forceTerminateCandidate: ProcessItem? = nil
+    @Published var showCleanupConfirm: Bool = false
+
     @Published var activeTab: DashboardTab = .overview
     @Published var settings: AppSettings {
         didSet {
@@ -158,19 +165,23 @@ final class AppModel: ObservableObject {
         isCollectingMetrics = true
 
         let service = metricsService
-        Task.detached(priority: .utility) { [weak self] in
-            let snap = service.collectSnapshot()
-            let procs = includeProcesses ? service.readProcesses(limit: 120) : nil
-            await MainActor.run {
-                guard let self else { return }
-                self.snapshot = snap
-                self.appendHistory(cpu: snap.cpu.totalPercent, ram: snap.memory.usedPercent)
-                if let procs {
-                    self.processes = procs
-                }
-                self.isCollectingMetrics = false
+        Task { [weak self] in
+            let (snap, procs) = await Task.detached(priority: .utility) {
+                (service.collectSnapshot(), includeProcesses ? service.readProcesses(limit: 120) : nil)
+            }.value
+            guard let self else { return }
+            self.snapshot = snap
+            self.appendHistory(cpu: snap.cpu.totalPercent, ram: snap.memory.usedPercent)
+            if let procs {
+                self.processes = procs
             }
+            self.isCollectingMetrics = false
         }
+    }
+
+    private enum ScanEvent: Sendable {
+        case progress(ScanProgress)
+        case finished([CleanupItem])
     }
 
     func startCleanupScan() {
@@ -187,25 +198,41 @@ final class AppModel: ObservableObject {
         let home = NSHomeDirectory()
         let scanner = scannerService
 
-        let task = Task.detached(priority: .utility) { [weak self] in
-            let items = scanner.scanAll(settings: currentSettings, homeDirectory: home) { progress in
-                if Task.isCancelled { return }
-                Task { @MainActor [weak self] in
-                    guard let self, self.isScanning, self.activeScanID == scanID else { return }
-                    self.scanPhase = "\(progress.phase) (\(progress.scannedCount)개 발견)"
+        let task = Task { [weak self] in
+            let stream = AsyncStream<ScanEvent> { continuation in
+                let worker = Task.detached(priority: .utility) {
+                    let items = scanner.scanAll(settings: currentSettings, homeDirectory: home) { progress in
+                        if !Task.isCancelled {
+                            continuation.yield(.progress(progress))
+                        }
+                    }
+                    if !Task.isCancelled {
+                        continuation.yield(.finished(items))
+                    }
+                    continuation.finish()
+                }
+                continuation.onTermination = { _ in
+                    worker.cancel()
                 }
             }
-            if Task.isCancelled { return }
-            await MainActor.run {
-                guard let self, !Task.isCancelled, self.isScanning, self.activeScanID == scanID else { return }
-                self.cleanupItems = items
-                self.selectedCleanupIDs = Set(items.filter { $0.recommendedSelected }.map { $0.id })
-                self.isScanning = false
-                self.activeScanID = nil
-                self.scanPhase = ""
-                self.lastScanDate = Date()
-                let totalText = Formatters.bytes(self.totalReclaimableBytes)
-                self.statusBanner = "스캔 완료: \(items.count)개 항목 · 최대 \(totalText) 확인됨 (아직 삭제되지 않음)"
+
+            for await event in stream {
+                guard let self, !Task.isCancelled, self.isScanning, self.activeScanID == scanID else {
+                    break
+                }
+                switch event {
+                case .progress(let progress):
+                    self.scanPhase = "\(progress.phase) (\(progress.scannedCount)개 발견)"
+                case .finished(let items):
+                    self.cleanupItems = items
+                    self.selectedCleanupIDs = Set(items.filter { $0.recommendedSelected }.map { $0.id })
+                    self.isScanning = false
+                    self.activeScanID = nil
+                    self.scanPhase = ""
+                    self.lastScanDate = Date()
+                    let totalText = Formatters.bytes(self.totalReclaimableBytes)
+                    self.statusBanner = "스캔 완료: \(items.count)개 항목 · 최대 \(totalText) 확인됨 (아직 삭제되지 않음)"
+                }
             }
         }
         scanTask = task
@@ -245,26 +272,26 @@ final class AppModel: ObservableObject {
         let service = actionService
         let home = NSHomeDirectory()
 
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let results = service.executeCleanup(items: targets, homeDirectory: home)
-            await MainActor.run {
-                guard let self else { return }
-                self.cleanupResults = results
-                let succeededIDs = Set(results.filter { $0.succeeded }.map { $0.item.id })
-                let freed = results.filter { $0.succeeded }.reduce(UInt64(0)) { $0 &+ $1.freedBytes }
-                let failedCount = results.filter { !$0.succeeded }.count
+        Task { [weak self] in
+            let results = await Task.detached(priority: .userInitiated) {
+                service.executeCleanup(items: targets, homeDirectory: home)
+            }.value
+            guard let self else { return }
+            self.cleanupResults = results
+            let succeededIDs = Set(results.filter { $0.succeeded }.map { $0.item.id })
+            let freed = results.filter { $0.succeeded }.reduce(UInt64(0)) { $0 &+ $1.freedBytes }
+            let failedCount = results.filter { !$0.succeeded }.count
 
-                self.cleanupItems.removeAll { succeededIDs.contains($0.id) }
-                self.selectedCleanupIDs.subtract(succeededIDs)
-                self.isCleaning = false
+            self.cleanupItems.removeAll { succeededIDs.contains($0.id) }
+            self.selectedCleanupIDs.subtract(succeededIDs)
+            self.isCleaning = false
 
-                if failedCount == 0 {
-                    self.statusBanner = "정리 완료: \(succeededIDs.count)개 항목 · 약 \(Formatters.bytes(freed)) 확보"
-                } else {
-                    self.statusBanner = "정리 부분 완료: 성공 \(succeededIDs.count)개 (\(Formatters.bytes(freed))), 실패 \(failedCount)개"
-                }
-                self.refreshNow(includeProcesses: false)
+            if failedCount == 0 {
+                self.statusBanner = "정리 완료: \(succeededIDs.count)개 항목 · 약 \(Formatters.bytes(freed)) 확보"
+            } else {
+                self.statusBanner = "정리 부분 완료: 성공 \(succeededIDs.count)개 (\(Formatters.bytes(freed))), 실패 \(failedCount)개"
             }
+            self.refreshNow(includeProcesses: false)
         }
     }
 

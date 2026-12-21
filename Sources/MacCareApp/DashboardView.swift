@@ -4,9 +4,6 @@ import MacCareCore
 
 struct DashboardView: View {
     @ObservedObject var model: AppModel
-    @State private var terminateCandidate: ProcessItem? = nil
-    @State private var forceTerminateCandidate: ProcessItem? = nil
-    @State private var showCleanupConfirm: Bool = false
 
     var body: some View {
         NavigationSplitView {
@@ -78,48 +75,48 @@ struct DashboardView: View {
         .confirmationDialog(
             "프로세스를 종료할까요?",
             isPresented: Binding(
-                get: { terminateCandidate != nil },
-                set: { if !$0 { terminateCandidate = nil } }
+                get: { model.terminateCandidate != nil },
+                set: { if !$0 { model.terminateCandidate = nil } }
             ),
             titleVisibility: .visible
         ) {
-            if let proc = terminateCandidate {
+            if let proc = model.terminateCandidate {
                 Button("정상 종료 (SIGTERM)", role: .destructive) {
                     model.terminate(proc, force: false)
-                    terminateCandidate = nil
+                    model.terminateCandidate = nil
                 }
                 Button("강제 종료 (SIGKILL)...") {
-                    forceTerminateCandidate = proc
-                    terminateCandidate = nil
+                    model.forceTerminateCandidate = proc
+                    model.terminateCandidate = nil
                 }
                 Button("취소", role: .cancel) {
-                    terminateCandidate = nil
+                    model.terminateCandidate = nil
                 }
             }
         } message: {
-            if let proc = terminateCandidate {
+            if let proc = model.terminateCandidate {
                 Text("\(proc.displayName) (PID \(proc.pid))\n저장되지 않은 작업은 먼저 저장하세요.")
             }
         }
         .confirmationDialog(
             "정말 강제 종료(SIGKILL)할까요?",
             isPresented: Binding(
-                get: { forceTerminateCandidate != nil },
-                set: { if !$0 { forceTerminateCandidate = nil } }
+                get: { model.forceTerminateCandidate != nil },
+                set: { if !$0 { model.forceTerminateCandidate = nil } }
             ),
             titleVisibility: .visible
         ) {
-            if let proc = forceTerminateCandidate {
+            if let proc = model.forceTerminateCandidate {
                 Button("강제 종료 실행", role: .destructive) {
                     model.terminate(proc, force: true)
-                    forceTerminateCandidate = nil
+                    model.forceTerminateCandidate = nil
                 }
                 Button("취소", role: .cancel) {
-                    forceTerminateCandidate = nil
+                    model.forceTerminateCandidate = nil
                 }
             }
         } message: {
-            if let proc = forceTerminateCandidate {
+            if let proc = model.forceTerminateCandidate {
                 Text("\(proc.displayName) (PID \(proc.pid))를 즉시 종료합니다. 복구되지 않을 수 있습니다.")
             }
         }
@@ -127,7 +124,7 @@ struct DashboardView: View {
             model.selectedHasDestructive
                 ? "복구 불가 항목이 포함되어 있습니다. 계속할까요?"
                 : "선택한 항목을 휴지통으로 이동할까요?",
-            isPresented: $showCleanupConfirm,
+            isPresented: $model.showCleanupConfirm,
             titleVisibility: .visible
         ) {
             Button(
@@ -393,7 +390,7 @@ struct DashboardView: View {
                     .frame(width: 70, alignment: .trailing)
 
                     Button("종료") {
-                        terminateCandidate = proc
+                        model.terminateCandidate = proc
                     }
                     .controlSize(.small)
                     .disabled(proc.isProtected)
@@ -516,7 +513,7 @@ struct DashboardView: View {
                     Text("선택: \(model.selectedCleanupItems.count)개 · \(Formatters.bytes(model.selectedCleanupBytes))")
                         .font(.caption.weight(.medium).monospacedDigit())
                     Button(model.selectedHasDestructive ? "선택 항목 정리 실행" : "휴지통으로 이동") {
-                        showCleanupConfirm = true
+                        model.showCleanupConfirm = true
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(model.selectedCleanupItems.isEmpty || model.isCleaning)
