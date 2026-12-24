@@ -123,7 +123,9 @@ def main() -> int:
         text = path.read_text(encoding="utf-8")
         errors.extend(check_balanced_delimiters(path, text))
         code_only = re.sub(r"//.*", "", text)
-        if re.search(r"@State\b", code_only):
+        # windows/는 SwiftUI가 아닌 SwiftCrossUI를 쓰며, 그쪽 @State는 매크로가 아닌 일반 property wrapper라 예외
+        is_windows = path.relative_to(ROOT).parts[0] == "windows"
+        if not is_windows and re.search(r"@State\b", code_only):
             errors.append(f"{path.relative_to(ROOT)}: avoid @State (macOS 27 CommandLineTools lacks SwiftUIMacros plugin); use @Published on ObservableObject")
         for sym, reason in banned_symbols.items():
             if sym in text:

@@ -19,17 +19,25 @@ public enum AutoCleanPolicy {
     /// 자동 감지에서 허용되는 안전한 캐시 규칙만 반환한다.
     /// (앱 삭제 잔여물, AI 모델, node_modules, 다운로드, Docker, 일반 앱 캐시는 절대 자동 제안하지 않음)
     public static var autoSafeRules: [CleanupRule] {
-        CleanupCatalog.rules.filter {
+        autoSafeRules(from: CleanupCatalog.rules)
+    }
+
+    /// 주어진 규칙 목록(예: Windows 카탈로그)에서 자동 감지 허용 규칙만 고른다. macOS와 같은 기준을 쓴다.
+    public static func autoSafeRules(from rules: [CleanupRule]) -> [CleanupRule] {
+        rules.filter {
             $0.category == .developerCaches && $0.risk == .safe && $0.recommendedSelected && !$0.enumerateChildren
         }
     }
 
     /// 현재 실행 중인 명령 줄 목록을 기반으로 작업 중인 rule ID 집합을 구한다.
-    public static func activeRuleIDs(fromProcessCommands commands: [String]) -> Set<String> {
+    public static func activeRuleIDs(
+        fromProcessCommands commands: [String],
+        keywordsByRuleID: [String: [String]] = activeProcessKeywordsByRuleID
+    ) -> Set<String> {
         let loweredCommands = commands.map { $0.lowercased() }
         var active = Set<String>()
 
-        for (ruleID, keywords) in activeProcessKeywordsByRuleID {
+        for (ruleID, keywords) in keywordsByRuleID {
             for cmd in loweredCommands {
                 let firstToken = cmd.split(separator: " ", maxSplits: 1).first.map(String.init) ?? cmd
                 let exeName = (firstToken as NSString).lastPathComponent
@@ -47,6 +55,19 @@ public enum AutoCleanPolicy {
             }
         }
         return active
+    }
+
+    /// 보류(snooze) 목록에서 쓰는 경로 키. macOS는 기존과 같고, Windows는 구분자·대소문자를 맞춘다.
+    public static func snoozeKey(_ path: String) -> String {
+        #if os(Windows)
+        var key = path.replacingOccurrences(of: "/", with: "\\").lowercased()
+        while key.count > 3 && key.hasSuffix("\\") {
+            key.removeLast()
+        }
+        return key
+        #else
+        return CleanupSafety.standardize(path).lowercased()
+        #endif
     }
 
     /// 자동 감지 CPU 보호 가드: 시스템이 바쁘거나 메모리 압력이 높으면 스캔 자체를 건너뛴다.
@@ -119,10 +140,11 @@ public enum AutoCleanPolicy {
         snoozedPaths: [String: Date],
         now: Date,
         settings: AppSettings,
-        diskUsedPercent: Double
+        diskUsedPercent: Double,
+        allowedRuleIDs overrideAllowedRuleIDs: Set<String>? = nil
     ) -> [AutoCleanupCandidate] {
         let minBytes = UInt64(max(10, settings.autoMonitorMinSizeMB)) * 1_000_000
-        let allowedRuleIDs = Set(autoSafeRules.map { $0.id })
+        let allowedRuleIDs = overrideAllowedRuleIDs ?? Set(autoSafeRules.map { $0.id })
 
         var output: [AutoCleanupCandidate] = []
         for item in candidates {
@@ -137,7 +159,7 @@ public enum AutoCleanPolicy {
                 continue
             }
 
-            let pathKey = CleanupSafety.standardize(item.path).lowercased()
+            let pathKey = snoozeKey(item.path)
             if let snoozeUntil = snoozedPaths[pathKey], snoozeUntil > now {
                 continue
             }

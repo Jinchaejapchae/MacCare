@@ -7,3 +7,6 @@ xcuserdata/
 .swiftpm/
 __pycache__/
 *.pyc
+windows/.build/
+windows/dist/
+windows/Package.resolved

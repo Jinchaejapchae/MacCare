@@ -1,0 +1,53 @@
+name: Windows Build & Test
+
+on:
+  push:
+    branches: [ main, 'claude/**' ]
+    paths:
+      - 'windows/**'
+      - 'Sources/MacCareCore/**'
+      - 'Package.swift'
+      - '.github/workflows/windows.yml'
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        # gha-setup-swift는 bash에서 경로가 안 잡혀 PowerShell을 쓴다.
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup VS Dev Environment
+        uses: seanmiddleditch/gha-setup-vsdevenv@v5
+
+      - name: Setup Swift 6.1
+        uses: compnerd/gha-setup-swift@v0.3.0
+        with:
+          branch: swift-6.1-release
+          tag: 6.1-RELEASE
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Run Windows core tests
+        working-directory: windows
+        run: swift test --filter MacCareWinCoreTests
+
+      - name: Build MacCare.exe (release)
+        working-directory: windows
+        run: swift build -c release
+
+      - name: Package
+        run: ./windows/scripts/package-windows.ps1 -Configuration release
+
+      - name: Upload MacCare for Windows
+        uses: actions/upload-artifact@v4
+        with:
+          name: MacCare-Windows
+          path: windows/dist/MacCare
