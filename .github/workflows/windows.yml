@@ -1,0 +1,79 @@
+name: Windows Build & Test
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'windows/**'
+      - 'Sources/MacCareCore/**'
+      - 'Package.swift'
+      - '.github/workflows/windows.yml'
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        # gha-setup-swift는 bash에서 경로가 안 잡혀 PowerShell을 쓴다.
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup VS Dev Environment
+        uses: seanmiddleditch/gha-setup-vsdevenv@v5
+
+      - name: Setup Swift 6.1
+        uses: compnerd/gha-setup-swift@v0.3.0
+        with:
+          branch: swift-6.1-release
+          tag: 6.1-RELEASE
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Run Windows core tests
+        working-directory: windows
+        run: swift test --filter MacCareWinCoreTests
+
+      - name: Build MacCare.exe (release)
+        working-directory: windows
+        run: swift build -c release
+
+      - name: Package
+        run: ./windows/scripts/package-windows.ps1 -Configuration release
+
+      - name: List package contents
+        run: Get-ChildItem windows/dist/MacCare | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Install Windows App Runtime 1.5 (for smoke test)
+        continue-on-error: true
+        run: |
+          $installer = "$env:RUNNER_TEMP\windowsappruntimeinstall-x64.exe"
+          Invoke-WebRequest -Uri "https://aka.ms/windowsappsdk/1.5/1.5.240205001-preview1/windowsappruntimeinstall-x64.exe" -OutFile $installer
+          & $installer --quiet --force
+          Start-Sleep -Seconds 5
+
+      - name: Smoke test (launch for 20s)
+        continue-on-error: true
+        run: |
+          $exe = Resolve-Path windows/dist/MacCare/MacCare.exe
+          $proc = Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe) -PassThru
+          Start-Sleep -Seconds 20
+          $proc.Refresh()
+          if ($proc.HasExited) {
+            Write-Host "MacCare.exe exited early with code $($proc.ExitCode)"
+            exit 1
+          }
+          Write-Host "MacCare.exe is still running after 20s (pid $($proc.Id))"
+          Get-Process -Id $proc.Id | Select-Object Id, ProcessName, WorkingSet64, MainWindowTitle | Format-List
+          Stop-Process -Id $proc.Id -Force
+
+      - name: Upload MacCare for Windows
+        uses: actions/upload-artifact@v4
+        with:
+          name: MacCare-Windows
+          path: windows/dist/MacCare

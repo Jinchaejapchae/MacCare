@@ -49,6 +49,10 @@ bash "$HOME/Projects/MacCare/scripts/install-mac.sh" --update
 
 > 실제 저장소 경로가 다르다면 `$HOME/Projects/MacCare` 부분만 바꿔주세요.
 
+## Windows 버전
+
+같은 Swift 코드(`MacCareCore` 공유)와 같은 화면 구성으로 만든 Windows 판은 [`windows/`](windows/README.md) 폴더에 있습니다. 트레이 아이콘 + 빠른 보기 창 + 대시보드 4탭.
+
 ## 테스트 및 정적 점검
 
 맥북(macOS):
