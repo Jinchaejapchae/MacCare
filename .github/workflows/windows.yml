@@ -2,7 +2,7 @@ name: Windows Build & Test
 
 on:
   push:
-    branches: [ main, 'claude/**' ]
+    branches: [ main ]
     paths:
       - 'windows/**'
       - 'Sources/MacCareCore/**'
@@ -45,6 +45,32 @@ jobs:
 
       - name: Package
         run: ./windows/scripts/package-windows.ps1 -Configuration release
+
+      - name: List package contents
+        run: Get-ChildItem windows/dist/MacCare | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Install Windows App Runtime 1.5 (for smoke test)
+        continue-on-error: true
+        run: |
+          $installer = "$env:RUNNER_TEMP\windowsappruntimeinstall-x64.exe"
+          Invoke-WebRequest -Uri "https://aka.ms/windowsappsdk/1.5/1.5.240205001-preview1/windowsappruntimeinstall-x64.exe" -OutFile $installer
+          & $installer --quiet --force
+          Start-Sleep -Seconds 5
+
+      - name: Smoke test (launch for 20s)
+        continue-on-error: true
+        run: |
+          $exe = Resolve-Path windows/dist/MacCare/MacCare.exe
+          $proc = Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe) -PassThru
+          Start-Sleep -Seconds 20
+          $proc.Refresh()
+          if ($proc.HasExited) {
+            Write-Host "MacCare.exe exited early with code $($proc.ExitCode)"
+            exit 1
+          }
+          Write-Host "MacCare.exe is still running after 20s (pid $($proc.Id))"
+          Get-Process -Id $proc.Id | Select-Object Id, ProcessName, WorkingSet64, MainWindowTitle | Format-List
+          Stop-Process -Id $proc.Id -Force
 
       - name: Upload MacCare for Windows
         uses: actions/upload-artifact@v4
