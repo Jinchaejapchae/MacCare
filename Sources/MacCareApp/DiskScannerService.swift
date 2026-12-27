@@ -506,6 +506,68 @@ final class DiskScannerService: @unchecked Sendable {
         )
     }
 
+    /// 종료된 앱의 안전한 재생성 캐시 폴더만 짧은 시간 예산(기본 1.2초) 안에서 조회한다.
+    func scanQuitCaches(
+        bundleID: String,
+        appName: String,
+        minSizeMB: Int,
+        excluded: [String],
+        homeDirectory: String = NSHomeDirectory(),
+        timeBudgetSeconds: TimeInterval = 1.2
+    ) -> [CleanupItem] {
+        let candidatePaths = AppQuitCachePolicy.candidateCachePaths(
+            bundleID: bundleID,
+            appName: appName,
+            homeDirectory: homeDirectory,
+            excluded: excluded
+        )
+        guard !candidatePaths.isEmpty else { return [] }
+
+        let deadline = Date().addingTimeInterval(timeBudgetSeconds)
+        let totalThresholdBytes = UInt64(max(1, minSizeMB)) * 1_000_000
+        let labelBase = appName.isEmpty ? bundleID : appName
+
+        var found: [CleanupItem] = []
+        var totalSize: UInt64 = 0
+
+        for path in candidatePaths {
+            if Task.isCancelled || Date() >= deadline { break }
+            guard fileManager.fileExists(atPath: path) else { continue }
+            let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+            guard CleanupSafety.validateTrashTarget(
+                path: path,
+                homeDirectory: homeDirectory,
+                resolvedPath: resolved
+            ).isAllowed else {
+                continue
+            }
+
+            let size = directorySize(atPath: path, hardLimit: 20_000, deadline: deadline)
+            guard size >= 512_000 else { continue }
+            totalSize &+= size
+
+            let leaf = (path as NSString).lastPathComponent
+            let short = Formatters.shortPath(path, homeDirectory: homeDirectory)
+            found.append(
+                CleanupItem(
+                    id: "quit-cache::\(path)",
+                    category: .systemCaches,
+                    name: "\(labelBase) · \(leaf)",
+                    path: path,
+                    sizeBytes: size,
+                    lastModified: modificationDate(atPath: path),
+                    note: "앱 종료 감지(\(short)) · 재생성 가능한 캐시 전용 폴더",
+                    risk: .safe,
+                    action: .trashPath,
+                    recommendedSelected: true
+                )
+            )
+        }
+
+        guard totalSize >= totalThresholdBytes else { return [] }
+        return found.sorted { $0.sizeBytes > $1.sizeBytes }
+    }
+
     private func scanAppLeftovers(homeDirectory: String) -> [CleanupItem] {
         let installedApps = collectInstalledApps(homeDirectory: homeDirectory)
         let runningBundleIDs = Set(

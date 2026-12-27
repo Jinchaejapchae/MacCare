@@ -27,6 +27,27 @@ final class ActionService: @unchecked Sendable {
         return (false, "종료 실패 (PID \(item.pid)): \(err)")
     }
 
+    /// 비파괴 최적화: 사용자 소유 유휴 백그라운드 프로세스의 CPU 스케줄링 우선순위를 낮춘다 (nice +10).
+    func deprioritizeProcess(_ item: ProcessItem, niceValue: Int32 = 10) -> (Bool, String) {
+        if item.pid <= 1 || CleanupSafety.isProtectedProcess(
+            pid: item.pid,
+            displayName: item.displayName,
+            command: item.command,
+            selfPID: getpid()
+        ) {
+            return (false, "보호된 프로세스(\(item.displayName))는 변경할 수 없습니다.")
+        }
+
+        let clampedNice = min(20, max(1, niceValue))
+        let status = Darwin.setpriority(PRIO_PROCESS, id_t(item.pid), clampedNice)
+        if status == 0 {
+            return (true, "\(item.displayName) (PID \(item.pid)) 우선순위 하향 (nice +\(clampedNice))")
+        }
+
+        let err = String(cString: strerror(errno))
+        return (false, "우선순위 변경 실패 (PID \(item.pid)): \(err)")
+    }
+
     func executeCleanup(items: [CleanupItem], homeDirectory: String = NSHomeDirectory()) -> [CleanupResult] {
         items.map { executeSingle($0, homeDirectory: homeDirectory) }
     }

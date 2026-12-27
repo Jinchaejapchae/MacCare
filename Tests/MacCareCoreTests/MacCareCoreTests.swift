@@ -352,5 +352,160 @@ import Foundation
         XCTAssertTrue(decoded.autoMonitorEnabled)
         XCTAssertEqual(decoded.autoMonitorIntervalMinutes, 15)
         XCTAssertEqual(decoded.autoMonitorGraceHours, 24)
+        XCTAssertTrue(decoded.autoMemoryOptimizeEnabled)
+        XCTAssertEqual(decoded.autoMemoryTriggerRAMPercent, 78)
+        XCTAssertEqual(decoded.autoMemoryIdleMinutes, 15)
+        XCTAssertTrue(decoded.autoTerminateStatelessWorkers)
+        XCTAssertTrue(decoded.cleanCacheOnAppQuitEnabled)
+        XCTAssertEqual(decoded.quitCacheMode, .autoTrash)
+        XCTAssertEqual(decoded.quitCacheMinSizeMB, 5)
+    }
+
+    @Test func testProcessIdleTrackerAndPIDReuseSafety() {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let t20 = t0.addingTimeInterval(20 * 60)
+        let t25 = t0.addingTimeInterval(25 * 60)
+
+        let worker = ProcessItem(
+            pid: 500, ppid: 1, cpuPercent: 0.2, memoryBytes: 600_000_000,
+            command: "/usr/bin/sourcekit-lsp", displayName: "sourcekit-lsp", isProtected: false, tag: .dev
+        )
+        let busyWorker = ProcessItem(
+            pid: 500, ppid: 1, cpuPercent: 18.0, memoryBytes: 600_000_000,
+            command: "/usr/bin/sourcekit-lsp", displayName: "sourcekit-lsp", isProtected: false, tag: .dev
+        )
+        let reusedPID = ProcessItem(
+            pid: 500, ppid: 1, cpuPercent: 0.1, memoryBytes: 600_000_000,
+            command: "/opt/homebrew/bin/gopls", displayName: "gopls", isProtected: false, tag: .dev
+        )
+
+        var tracker = ProcessIdleTracker()
+        tracker.update(processes: [worker], now: t0)
+        tracker.update(processes: [worker], now: t20)
+        XCTAssertEqual(tracker.idleMinutes(for: 500, command: worker.command, now: t20), 20)
+
+        // PID가 다른 명령으로 재사용되면 유휴 시작 시각이 초기화되어야 함
+        tracker.update(processes: [reusedPID], now: t25)
+        XCTAssertEqual(tracker.idleMinutes(for: 500, command: reusedPID.command, now: t25), 0)
+
+        // CPU 사용량이 올라가면 유휴 추적에서 제거되어야 함
+        tracker.update(processes: [busyWorker], now: t25)
+        XCTAssertEqual(tracker.idleMinutes(for: 500, command: busyWorker.command, now: t25), 0)
+    }
+
+    @Test func testProcessMemoryOptimizerProtectionAndActions() {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let t25 = t0.addingTimeInterval(25 * 60)
+        var settings = AppSettings.defaultSettings(homeDirectory: "/Users/me")
+        settings.excludedProcessNames = ["gopls"]
+
+        let highMem = MemorySnapshot(
+            totalBytes: 16_000_000_000,
+            appBytes: 10_000_000_000,
+            wiredBytes: 2_000_000_000,
+            compressedBytes: 1_500_000_000,
+            cachedBytes: 1_000_000_000,
+            freeBytes: 1_500_000_000,
+            swapUsedBytes: 2_000_000_000,
+            swapTotalBytes: 4_000_000_000,
+            pressure: .warning
+        )
+
+        let idleLSP = ProcessItem(
+            pid: 101, ppid: 1, cpuPercent: 0.1, memoryBytes: 1_100_000_000,
+            command: "/usr/bin/sourcekit-lsp", displayName: "sourcekit-lsp", isProtected: false, tag: .dev
+        )
+        let idleChrome = ProcessItem(
+            pid: 102, ppid: 1, cpuPercent: 0.2, memoryBytes: 850_000_000,
+            command: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome Helper",
+            displayName: "Google Chrome Helper", isProtected: false, tag: .browser
+        )
+        let frontApp = ProcessItem(
+            pid: 200, ppid: 1, cpuPercent: 0.1, memoryBytes: 900_000_000,
+            command: "/Applications/Cursor.app/Contents/MacOS/Cursor",
+            displayName: "Cursor", isProtected: false, tag: .ai
+        )
+        let frontChild = ProcessItem(
+            pid: 201, ppid: 200, cpuPercent: 0.0, memoryBytes: 600_000_000,
+            command: "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper",
+            displayName: "Cursor Helper", isProtected: false, tag: .ai
+        )
+        let frontGrandchild = ProcessItem(
+            pid: 202, ppid: 201, cpuPercent: 0.0, memoryBytes: 700_000_000,
+            command: "/usr/bin/sourcekit-lsp", displayName: "sourcekit-lsp", isProtected: false, tag: .dev
+        )
+        let excludedGopls = ProcessItem(
+            pid: 103, ppid: 1, cpuPercent: 0.0, memoryBytes: 700_000_000,
+            command: "/opt/homebrew/bin/gopls", displayName: "gopls", isProtected: false, tag: .dev
+        )
+        let protectedWS = ProcessItem(
+            pid: 50, ppid: 1, cpuPercent: 0.0, memoryBytes: 1_200_000_000,
+            command: "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer",
+            displayName: "WindowServer", isProtected: true, tag: .system
+        )
+
+        let procs = [idleLSP, idleChrome, frontApp, frontChild, frontGrandchild, excludedGopls, protectedWS]
+        var tracker = ProcessIdleTracker()
+        tracker.update(processes: procs, now: t0)
+        tracker.update(processes: procs, now: t25)
+
+        let plan = ProcessMemoryOptimizer.evaluate(
+            processes: procs,
+            memory: highMem,
+            idleTracker: tracker,
+            now: t25,
+            settings: settings,
+            frontmostPID: 200
+        )
+
+        // 무상태 유휴 워커(101)는 자동 종료, 일반 브라우저 헬퍼(102)는 비파괴 우선순위 하향 + 종료 제안
+        // 전면 앱(200), 전면 자식(201), 사용자 제외(103), 보호 프로세스(50)는 모두 제외
+        XCTAssertEqual(plan.autoActions.map { $0.process.pid }, [101, 102])
+        XCTAssertEqual(plan.autoActions[0].action, .terminateIdleWorker)
+        XCTAssertEqual(plan.autoActions[0].priority, .p1)
+        XCTAssertEqual(plan.autoActions[1].action, .deprioritize)
+        XCTAssertEqual(plan.suggestions.map { $0.process.pid }, [102])
+
+        // 자동 종료 옵션을 끄면 무상태 워커도 우선순위 하향 + 종료 제안으로만 처리
+        settings.autoTerminateStatelessWorkers = false
+        let safePlan = ProcessMemoryOptimizer.evaluate(
+            processes: procs,
+            memory: highMem,
+            idleTracker: tracker,
+            now: t25,
+            settings: settings,
+            frontmostPID: 200
+        )
+        XCTAssertEqual(safePlan.autoActions.map { $0.action }, [.deprioritize, .deprioritize])
+        XCTAssertEqual(safePlan.suggestions.map { $0.process.pid }, [101, 102])
+    }
+
+    @Test func testAppQuitCachePolicyPathsAndProtection() {
+        let home = "/Users/tester"
+
+        // Apple / MacCare / 1Password 및 사용자 제외 앱은 대상에서 차단
+        XCTAssertFalse(AppQuitCachePolicy.isEligibleApp(bundleID: "com.apple.Safari", appName: "Safari", excluded: []))
+        XCTAssertFalse(AppQuitCachePolicy.isEligibleApp(bundleID: "com.jinchaejapchae.maccare", appName: "MacCare", excluded: []))
+        XCTAssertFalse(AppQuitCachePolicy.isEligibleApp(bundleID: "com.1password.1password", appName: "1Password", excluded: []))
+        XCTAssertFalse(AppQuitCachePolicy.isEligibleApp(bundleID: "com.google.Chrome", appName: "Google Chrome", excluded: ["chrome"]))
+
+        // Chrome 종료 시 안전한 캐시 경로만 포함 (로그인/프로필 경로 미포함)
+        let chromePaths = AppQuitCachePolicy.candidateCachePaths(
+            bundleID: "com.google.Chrome",
+            appName: "Google Chrome",
+            homeDirectory: home
+        )
+        XCTAssertTrue(chromePaths.contains("\(home)/Library/Caches/com.google.Chrome"))
+        XCTAssertTrue(chromePaths.contains("\(home)/Library/Caches/Google/Chrome"))
+        XCTAssertTrue(chromePaths.contains("\(home)/Library/Application Support/Google Chrome/GPUCache"))
+        XCTAssertFalse(chromePaths.contains("\(home)/Library/Application Support/Google Chrome"))
+
+        // 경로 탈출 시도 차단
+        let traversalPaths = AppQuitCachePolicy.candidateCachePaths(
+            bundleID: "../../etc",
+            appName: "../Documents",
+            homeDirectory: home
+        )
+        XCTAssertTrue(traversalPaths.isEmpty)
     }
 }

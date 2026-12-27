@@ -64,6 +64,23 @@ final class AppModel: ObservableObject {
     @Published var showAutoCleanConfirm: Bool = false
     @Published var autoCleanP1Only: Bool = false
 
+    // 메모리·프로세스 자동 최적화 상태
+    @Published var processSuggestions: [ProcessOptimizationCandidate] = []
+    @Published var memoryOptimizerStatus: String = "대기 중 (3분 주기)"
+    @Published var isOptimizingMemory: Bool = false
+    @Published var lastMemoryOptimizeDate: Date? = nil
+
+    // 앱 종료 시 캐시 자동 정리 상태
+    @Published var quitCacheSuggestions: [AutoCleanupCandidate] = []
+    @Published var quitCacheStatus: String = "앱 종료 감시 중 (유휴 CPU 0%)"
+
+    // 최근 자동 최적화 / 앱 종료 캐시 정리 기록
+    @Published var activityLog: [AutoActivityEntry] = []
+
+    // 설정 입력 필드 (macOS 27 CommandLineTools @State 회피)
+    @Published var excludedProcessDraft: String = ""
+    @Published var quitCacheExcludedDraft: String = ""
+
     @Published var activeTab: DashboardTab = .overview
     @Published var settings: AppSettings {
         didSet {
@@ -74,6 +91,13 @@ final class AppModel: ObservableObject {
             if oldValue.autoMonitorEnabled != settings.autoMonitorEnabled ||
                 oldValue.autoMonitorIntervalMinutes != settings.autoMonitorIntervalMinutes {
                 restartAutoMonitorTimer()
+            }
+            if oldValue.autoMemoryOptimizeEnabled != settings.autoMemoryOptimizeEnabled {
+                restartMemoryOptimizerTimer()
+            }
+            if oldValue.cleanCacheOnAppQuitEnabled != settings.cleanCacheOnAppQuitEnabled ||
+                oldValue.quitCacheMode != settings.quitCacheMode {
+                updateQuitCacheStatusLabel()
             }
         }
     }
@@ -88,14 +112,21 @@ final class AppModel: ObservableObject {
 
     private var timer: Timer?
     private var autoMonitorTimer: Timer?
+    private var memoryOptimizerTimer: Timer?
+    private var workspaceTerminationObserver: NSObjectProtocol?
     private var scanTask: Task<Void, Never>?
     private var activeScanID: UUID? = nil
     private var isCollectingMetrics = false
     private var isDashboardVisible = false
     private var snoozedAutoPaths: [String: Date] = [:]
+    private var idleTracker = ProcessIdleTracker()
+    private var deprioritizedPIDs: Set<Int32> = []
+    private var quitCacheAppMeta: [String: (bundleID: String, appName: String)] = [:]
     private let maxHistoryCount = 60
+    private let maxActivityLogCount = 30
     private let settingsKey = "MacCare.AppSettings.v1"
     private let snoozeKey = "MacCare.SnoozedAutoPaths.v1"
+    private let activityLogKey = "MacCare.AutoActivityLog.v1"
 
     init() {
         let home = NSHomeDirectory()
@@ -110,9 +141,15 @@ final class AppModel: ObservableObject {
             let now = Date()
             self.snoozedAutoPaths = decodedSnooze.filter { $0.value > now }
         }
+        if let logData = UserDefaults.standard.data(forKey: activityLogKey),
+           let decodedLog = try? JSONDecoder().decode([AutoActivityEntry].self, from: logData) {
+            self.activityLog = Array(decodedLog.prefix(maxActivityLogCount))
+        }
 
         self.hardware = metricsService.readHardwareInfo()
         refreshLaunchAtLoginStatus()
+        updateQuitCacheStatusLabel()
+        startWorkspaceTerminationObserver()
         warmUpAndStart()
     }
 
@@ -212,6 +249,7 @@ final class AppModel: ObservableObject {
             self.appendHistory(cpu: snap.cpu.totalPercent, ram: snap.memory.usedPercent)
             if let procs {
                 self.processes = procs
+                self.idleTracker.update(processes: procs, now: Date())
             }
             self.isCollectingMetrics = false
         }
@@ -337,7 +375,9 @@ final class AppModel: ObservableObject {
         let (ok, message) = actionService.terminateProcess(item, force: force)
         statusBanner = message
         if ok {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            processSuggestions.removeAll { $0.process.pid == item.pid }
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 800_000_000)
                 self?.refreshNow(includeProcesses: true)
             }
         }
@@ -531,6 +571,14 @@ final class AppModel: ObservableObject {
             } else {
                 self.statusBanner = "자동 제안 정리 부분 완료: 성공 \(succeededIDs.count)개 (\(Formatters.bytes(freed))), 실패 \(failedCount)개"
             }
+            if !succeededIDs.isEmpty {
+                self.recordActivity(
+                    kind: .autoCacheCleaned,
+                    title: "안전 캐시 \(succeededIDs.count)개 정리",
+                    detail: "승인 후 휴지통으로 이동됨",
+                    reclaimedBytes: freed
+                )
+            }
             self.autoMonitorStatus = self.autoCandidates.isEmpty ? "저부하 대기 중 · 정리 완료" : "남은 승인 대기: \(self.autoCandidates.count)개"
             self.refreshNow(includeProcesses: false)
         }
@@ -547,31 +595,447 @@ final class AppModel: ObservableObject {
         autoMonitorStatus = "제안을 \(Int(hours))시간 동안 보류했습니다."
     }
 
+    // MARK: - Automatic Memory & Process Optimizer
+
+    func optimizeMemoryAndProcesses(manual: Bool = false) {
+        guard !isOptimizingMemory else { return }
+        if !manual && !settings.autoMemoryOptimizeEnabled {
+            memoryOptimizerStatus = "자동 최적화 꺼짐"
+            return
+        }
+
+        isOptimizingMemory = true
+        if manual {
+            memoryOptimizerStatus = "유휴 메모리·프로세스 분석 중…"
+        }
+
+        let currentSettings = settings
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let currentTracker = idleTracker
+        let alreadyDeprioritized = deprioritizedPIDs
+        let metrics = metricsService
+        let actions = actionService
+
+        Task { [weak self] in
+            let outcome = await Task.detached(priority: .background) {
+                let snap = metrics.collectSnapshot()
+                let procs = metrics.readProcesses(limit: 180)
+                let now = Date()
+
+                var updatedTracker = currentTracker
+                updatedTracker.update(processes: procs, now: now)
+
+                let livePIDs = Set(procs.map { $0.pid })
+                var updatedDeprioritized = alreadyDeprioritized.intersection(livePIDs)
+
+                let plan = ProcessMemoryOptimizer.evaluate(
+                    processes: procs,
+                    memory: snap.memory,
+                    idleTracker: updatedTracker,
+                    now: now,
+                    settings: currentSettings,
+                    frontmostPID: frontmostPID,
+                    alreadyDeprioritizedPIDs: updatedDeprioritized,
+                    forceManual: manual
+                )
+
+                var terminatedCount = 0
+                var deprioritizedCount = 0
+                var reclaimedBytes: UInt64 = 0
+                var newLogs: [AutoActivityEntry] = []
+
+                for candidate in plan.autoActions {
+                    switch candidate.action {
+                    case .terminateIdleWorker:
+                        let (ok, _) = actions.terminateProcess(candidate.process, force: false)
+                        if ok {
+                            terminatedCount += 1
+                            reclaimedBytes &+= candidate.process.memoryBytes
+                            updatedTracker.remove(pid: candidate.process.pid)
+                            updatedDeprioritized.remove(candidate.process.pid)
+                            newLogs.append(
+                                AutoActivityEntry(
+                                    timestamp: now,
+                                    kind: .processOptimized,
+                                    title: "\(candidate.process.displayName) 안전 종료",
+                                    detail: candidate.reason,
+                                    reclaimedBytes: candidate.process.memoryBytes
+                                )
+                            )
+                        }
+                    case .deprioritize:
+                        let (ok, _) = actions.deprioritizeProcess(candidate.process, niceValue: 10)
+                        if ok {
+                            deprioritizedCount += 1
+                            updatedDeprioritized.insert(candidate.process.pid)
+                            newLogs.append(
+                                AutoActivityEntry(
+                                    timestamp: now,
+                                    kind: .processOptimized,
+                                    title: "\(candidate.process.displayName) 우선순위 하향",
+                                    detail: candidate.reason,
+                                    reclaimedBytes: 0
+                                )
+                            )
+                        }
+                    case .suggestTerminate:
+                        break
+                    }
+                }
+
+                let selfCPU = metrics.readSelfCPUPercent()
+                return (snap, procs, updatedTracker, updatedDeprioritized, plan.suggestions, terminatedCount, deprioritizedCount, reclaimedBytes, newLogs, selfCPU)
+            }.value
+
+            guard let self else { return }
+            let (snap, procs, updatedTracker, updatedDeprioritized, suggestions, terminatedCount, deprioritizedCount, reclaimedBytes, newLogs, selfCPU) = outcome
+
+            self.isOptimizingMemory = false
+            self.snapshot = snap
+            self.processes = procs
+            self.idleTracker = updatedTracker
+            self.deprioritizedPIDs = updatedDeprioritized
+            self.processSuggestions = suggestions
+            self.selfCPUPercent = selfCPU
+            self.lastMemoryOptimizeDate = Date()
+
+            for entry in newLogs {
+                self.recordActivity(entry)
+            }
+
+            if terminatedCount > 0 || deprioritizedCount > 0 {
+                var parts: [String] = []
+                if terminatedCount > 0 {
+                    parts.append("유휴 워커 \(terminatedCount)개 종료(\(Formatters.bytes(reclaimedBytes)))")
+                }
+                if deprioritizedCount > 0 {
+                    parts.append("백그라운드 \(deprioritizedCount)개 우선순위 하향")
+                }
+                let summary = parts.joined(separator: " · ")
+                self.memoryOptimizerStatus = "최적화 완료: \(summary)"
+                if manual {
+                    self.statusBanner = "메모리·프로세스 최적화 완료: \(summary)"
+                }
+            } else if !suggestions.isEmpty {
+                self.memoryOptimizerStatus = "직접 확인 필요한 유휴 고메모리 프로세스 \(suggestions.count)개"
+                if manual {
+                    self.statusBanner = "자동 종료 대상은 없으며, 확인 후 종료할 유휴 프로세스 \(suggestions.count)개를 표시했습니다."
+                }
+            } else {
+                let ramPct = Formatters.compactPercent(snap.memory.usedPercent)
+                self.memoryOptimizerStatus = manual
+                    ? "지금 정리할 불필요 유휴 프로세스가 없습니다 (RAM \(ramPct))."
+                    : "정상 감시 중 (RAM \(ramPct) · 3분 주기)"
+                if manual {
+                    self.statusBanner = "메모리·프로세스 점검 완료: 불필요한 유휴 프로세스가 없습니다."
+                }
+            }
+        }
+    }
+
+    func dismissProcessSuggestion(_ candidate: ProcessOptimizationCandidate) {
+        processSuggestions.removeAll { $0.id == candidate.id }
+    }
+
+    func addExcludedProcess(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !settings.excludedProcessNames.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            settings.excludedProcessNames.append(trimmed)
+        }
+        excludedProcessDraft = ""
+    }
+
+    func removeExcludedProcess(_ name: String) {
+        settings.excludedProcessNames.removeAll { $0 == name }
+    }
+
+    // MARK: - App-Quit Cache Auto Cleaner (Event-Driven, 0% Idle CPU)
+
+    private func startWorkspaceTerminationObserver() {
+        workspaceTerminationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                return
+            }
+            // 브라우저/Electron 렌더러 등 배경 전용 헬퍼(.prohibited) 종료는 본체 앱 실행 중일 수 있으므로 무시한다.
+            guard app.activationPolicy != .prohibited else { return }
+            let bundleID = app.bundleIdentifier ?? ""
+            let appName = app.localizedName ?? ""
+            Task { @MainActor [weak self] in
+                self?.handleApplicationTerminated(bundleID: bundleID, appName: appName)
+            }
+        }
+    }
+
+    /// bundleID(빈 문자열 포함)와 localizedName 모두를 대조해 앱 또는 동일 번들 패밀리가 재실행 중인지 확인한다.
+    private func isApplicationRunning(bundleID: String, appName: String) -> Bool {
+        let lowerBundle = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerName = appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        for running in NSWorkspace.shared.runningApplications {
+            if !lowerBundle.isEmpty, let runningBundle = running.bundleIdentifier?.lowercased(), !runningBundle.isEmpty {
+                if runningBundle == lowerBundle ||
+                    runningBundle.hasPrefix(lowerBundle + ".") ||
+                    lowerBundle.hasPrefix(runningBundle + ".") {
+                    return true
+                }
+            }
+            if !lowerName.isEmpty, let runningName = running.localizedName?.lowercased(), !runningName.isEmpty {
+                if runningName == lowerName {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func handleApplicationTerminated(bundleID: String, appName: String) {
+        guard settings.cleanCacheOnAppQuitEnabled else { return }
+        guard AppQuitCachePolicy.isEligibleApp(
+            bundleID: bundleID,
+            appName: appName,
+            excluded: settings.quitCacheExcludedBundleIDs
+        ) else {
+            return
+        }
+
+        let currentSettings = settings
+        let home = NSHomeDirectory()
+        let scanner = scannerService
+        let actions = actionService
+        let label = appName.isEmpty ? bundleID : appName
+
+        Task { [weak self] in
+            // 앱이 종료 직후 파일을 정리할 시간을 주고, 자동 재시작(업데이트 등) 여부를 확인한다.
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard let self, self.settings.cleanCacheOnAppQuitEnabled else { return }
+            guard !self.isApplicationRunning(bundleID: bundleID, appName: appName) else { return }
+
+            let items = await Task.detached(priority: .background) {
+                scanner.scanQuitCaches(
+                    bundleID: bundleID,
+                    appName: appName,
+                    minSizeMB: currentSettings.quitCacheMinSizeMB,
+                    excluded: currentSettings.quitCacheExcludedBundleIDs,
+                    homeDirectory: home,
+                    timeBudgetSeconds: 1.2
+                )
+            }.value
+
+            guard !items.isEmpty else { return }
+            // 스캔(최대 1.2초) 도중 앱이 재실행되었다면 캐시를 건드리지 않고 즉시 중단한다 (TOCTOU 방지).
+            guard self.settings.cleanCacheOnAppQuitEnabled,
+                  !self.isApplicationRunning(bundleID: bundleID, appName: appName) else {
+                return
+            }
+
+            if self.settings.quitCacheMode == .autoTrash {
+                let results = await Task.detached(priority: .utility) {
+                    actions.executeCleanup(items: items, homeDirectory: home)
+                }.value
+
+                let succeeded = results.filter { $0.succeeded }
+                let freed = succeeded.reduce(UInt64(0)) { $0 &+ $1.freedBytes }
+                guard !succeeded.isEmpty else { return }
+
+                let summary = "\(label) 종료 캐시 \(succeeded.count)개 · \(Formatters.bytes(freed)) 휴지통 이동"
+                self.quitCacheStatus = summary
+                self.recordActivity(
+                    kind: .quitCacheCleaned,
+                    title: "\(label) 종료 시 캐시 정리",
+                    detail: "\(succeeded.count)개 캐시 폴더 휴지통 이동",
+                    reclaimedBytes: freed
+                )
+                if freed >= 50_000_000 {
+                    self.postSimpleNotification(
+                        identifier: "MacCare.QuitCache.\(bundleID.isEmpty ? label : bundleID)",
+                        title: "MacCare 앱 종료 캐시 정리",
+                        body: summary
+                    )
+                }
+            } else {
+                let diskUsed = self.snapshot.disk.usedPercent
+                let existingKeys = Set(self.quitCacheSuggestions.map { CleanupSafety.standardize($0.item.path).lowercased() })
+                var addedBytes: UInt64 = 0
+                var addedCount = 0
+
+                for item in items {
+                    let key = CleanupSafety.standardize(item.path).lowercased()
+                    guard !existingKeys.contains(key) else { continue }
+                    let pInfo = AutoCleanPolicy.classifyPriority(for: item, diskUsedPercent: diskUsed)
+                    self.quitCacheAppMeta[item.id] = (bundleID: bundleID, appName: appName)
+                    self.quitCacheSuggestions.append(
+                        AutoCleanupCandidate(
+                            item: item,
+                            priority: pInfo.priority,
+                            reason: "\(label) 종료 직후 감지된 캐시"
+                        )
+                    )
+                    addedBytes &+= item.sizeBytes
+                    addedCount += 1
+                }
+
+                if addedCount > 0 {
+                    self.quitCacheSuggestions.sort { lhs, rhs in
+                        if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+                        return lhs.item.sizeBytes > rhs.item.sizeBytes
+                    }
+                    self.quitCacheStatus = "\(label) 종료 캐시 승인 대기 (\(Formatters.bytes(addedBytes)))"
+                    self.postSimpleNotification(
+                        identifier: "MacCare.QuitCacheAsk",
+                        title: "MacCare 앱 종료 캐시 확인",
+                        body: "\(label) 종료 후 \(Formatters.bytes(addedBytes)) 캐시가 남았습니다. 확인 후 휴지통으로 이동하세요."
+                    )
+                }
+            }
+        }
+    }
+
+    func approveQuitCacheSuggestions(_ candidates: [AutoCleanupCandidate]? = nil) {
+        let requested = candidates ?? quitCacheSuggestions
+        guard !requested.isEmpty, !isCleaning else { return }
+
+        // 승인 시점에 앱이 다시 실행 중이면 보호를 위해 해당 캐시는 건너뛴다.
+        var eligible: [CleanupItem] = []
+        var skippedRunningIDs = Set<String>()
+        for candidate in requested {
+            if let meta = quitCacheAppMeta[candidate.id],
+               isApplicationRunning(bundleID: meta.bundleID, appName: meta.appName) {
+                skippedRunningIDs.insert(candidate.id)
+                continue
+            }
+            eligible.append(candidate.item)
+        }
+
+        if !skippedRunningIDs.isEmpty {
+            quitCacheSuggestions.removeAll { skippedRunningIDs.contains($0.id) }
+            for id in skippedRunningIDs { quitCacheAppMeta.removeValue(forKey: id) }
+        }
+
+        guard !eligible.isEmpty else {
+            statusBanner = "앱이 다시 실행 중이어서 캐시 정리를 건너뛰었습니다."
+            updateQuitCacheStatusLabel()
+            return
+        }
+
+        isCleaning = true
+        let service = actionService
+        let home = NSHomeDirectory()
+        let skippedCount = skippedRunningIDs.count
+
+        Task { [weak self] in
+            let results = await Task.detached(priority: .userInitiated) {
+                service.executeCleanup(items: eligible, homeDirectory: home)
+            }.value
+            guard let self else { return }
+            self.isCleaning = false
+
+            let succeededIDs = Set(results.filter { $0.succeeded }.map { $0.item.id })
+            let missingIDs = Set(
+                results
+                    .filter { !$0.succeeded && !FileManager.default.fileExists(atPath: $0.item.path) }
+                    .map { $0.item.id }
+            )
+            let removeIDs = succeededIDs.union(missingIDs)
+            let freed = results.filter { $0.succeeded }.reduce(UInt64(0)) { $0 &+ $1.freedBytes }
+
+            self.quitCacheSuggestions.removeAll { removeIDs.contains($0.id) }
+            for id in removeIDs { self.quitCacheAppMeta.removeValue(forKey: id) }
+
+            if !succeededIDs.isEmpty {
+                let skipSuffix = skippedCount > 0 ? " (재실행 앱 \(skippedCount)개 제외)" : ""
+                self.statusBanner = "앱 종료 캐시 \(succeededIDs.count)개 · \(Formatters.bytes(freed)) 휴지통 이동 완료\(skipSuffix)"
+                self.recordActivity(
+                    kind: .quitCacheCleaned,
+                    title: "앱 종료 캐시 \(succeededIDs.count)개 승인 정리",
+                    detail: "휴지통으로 이동됨",
+                    reclaimedBytes: freed
+                )
+            } else if skippedCount > 0 {
+                self.statusBanner = "재실행 중인 앱 \(skippedCount)개의 캐시는 보호를 위해 건너뛰었습니다."
+            }
+            self.updateQuitCacheStatusLabel()
+        }
+    }
+
+    func dismissQuitCacheSuggestions() {
+        quitCacheSuggestions = []
+        quitCacheAppMeta = [:]
+        updateQuitCacheStatusLabel()
+    }
+
+    func addQuitCacheExcluded(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !settings.quitCacheExcludedBundleIDs.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            settings.quitCacheExcludedBundleIDs.append(trimmed)
+        }
+        quitCacheExcludedDraft = ""
+    }
+
+    func removeQuitCacheExcluded(_ id: String) {
+        settings.quitCacheExcludedBundleIDs.removeAll { $0 == id }
+    }
+
+    func clearActivityLog() {
+        activityLog = []
+        saveActivityLog()
+    }
+
+    private func recordActivity(kind: AutoActivityKind, title: String, detail: String, reclaimedBytes: UInt64) {
+        recordActivity(AutoActivityEntry(kind: kind, title: title, detail: detail, reclaimedBytes: reclaimedBytes))
+    }
+
+    private func recordActivity(_ entry: AutoActivityEntry) {
+        activityLog.insert(entry, at: 0)
+        if activityLog.count > maxActivityLogCount {
+            activityLog = Array(activityLog.prefix(maxActivityLogCount))
+        }
+        saveActivityLog()
+    }
+
+    private func updateQuitCacheStatusLabel() {
+        if !settings.cleanCacheOnAppQuitEnabled {
+            quitCacheStatus = "앱 종료 시 캐시 정리 꺼짐"
+        } else {
+            quitCacheStatus = "앱 종료 감시 중 · \(settings.quitCacheMode.rawValue) (유휴 CPU 0%)"
+        }
+    }
+
     private func postAutoCleanNotification(candidates: [AutoCleanupCandidate]) {
+        let p1Count = candidates.filter { $0.priority == .p1 }.count
+        let total = Formatters.bytes(candidates.reduce(0) { $0 &+ $1.item.sizeBytes })
+        let body = p1Count > 0
+            ? "우선순위 P1 \(p1Count)개 포함 · 작업 중이지 않은 안전 캐시입니다. MacCare에서 확인 후 휴지통으로 이동하세요."
+            : "작업 중이지 않은 안전 캐시를 찾았습니다. MacCare에서 우선순위를 확인하고 승인하세요."
+        postSimpleNotification(
+            identifier: "MacCare.AutoProposal",
+            title: "MacCare 정리 제안 (\(candidates.count)개 · \(total))",
+            body: body
+        )
+    }
+
+    private func postSimpleNotification(identifier: String, title: String, body: String) {
         guard settings.autoMonitorNotifications else { return }
         // .app 번들 외부에서 직접 바이너리를 실행할 때 UNUserNotificationCenter 예외 방지
         guard Bundle.main.bundleURL.pathExtension == "app", Bundle.main.bundleIdentifier != nil else {
             return
         }
-        let center = UNUserNotificationCenter.current()
-        let p1Count = candidates.filter { $0.priority == .p1 }.count
-        let total = Formatters.bytes(candidates.reduce(0) { $0 &+ $1.item.sizeBytes })
-
-        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
             guard granted else { return }
             let content = UNMutableNotificationContent()
-            content.title = "MacCare 정리 제안 (\(candidates.count)개 · \(total))"
-            if p1Count > 0 {
-                content.body = "우선순위 P1 \(p1Count)개 포함 · 작업 중이지 않은 안전 캐시입니다. MacCare에서 확인 후 휴지통으로 이동하세요."
-            } else {
-                content.body = "작업 중이지 않은 안전 캐시를 찾았습니다. MacCare에서 우선순위를 확인하고 승인하세요."
-            }
+            content.title = title
+            content.body = body
             let request = UNNotificationRequest(
-                identifier: "MacCare.AutoProposal",
+                identifier: identifier,
                 content: content,
                 trigger: nil
             )
-            center.add(request, withCompletionHandler: nil)
+            UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
         }
     }
 
@@ -585,6 +1049,7 @@ final class AppModel: ObservableObject {
         }
         restartTimer()
         restartAutoMonitorTimer()
+        restartMemoryOptimizerTimer()
     }
 
     private func restartTimer() {
@@ -616,6 +1081,22 @@ final class AppModel: ObservableObject {
         autoMonitorTimer?.tolerance = interval * 0.25
     }
 
+    private func restartMemoryOptimizerTimer() {
+        memoryOptimizerTimer?.invalidate()
+        guard settings.autoMemoryOptimizeEnabled else {
+            memoryOptimizerStatus = "자동 최적화 꺼짐"
+            return
+        }
+        memoryOptimizerStatus = "정상 감시 중 (3분 주기 · RAM \(Int(settings.autoMemoryTriggerRAMPercent))%+)"
+        let interval: TimeInterval = 180.0
+        memoryOptimizerTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.optimizeMemoryAndProcesses(manual: false)
+            }
+        }
+        memoryOptimizerTimer?.tolerance = 45.0
+    }
+
     private func appendHistory(cpu: Double, ram: Double) {
         cpuHistory.append(cpu)
         if cpuHistory.count > maxHistoryCount {
@@ -639,6 +1120,12 @@ final class AppModel: ObservableObject {
         snoozedAutoPaths = pruned
         if let data = try? JSONEncoder().encode(pruned) {
             UserDefaults.standard.set(data, forKey: snoozeKey)
+        }
+    }
+
+    private func saveActivityLog() {
+        if let data = try? JSONEncoder().encode(activityLog) {
+            UserDefaults.standard.set(data, forKey: activityLogKey)
         }
     }
 }

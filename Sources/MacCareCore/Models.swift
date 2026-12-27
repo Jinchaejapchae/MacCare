@@ -417,6 +417,105 @@ public struct AutoCleanupCandidate: Identifiable, Equatable, Sendable {
     }
 }
 
+public enum ProcessOptimizationActionKind: String, Codable, Sendable {
+    case deprioritize
+    case terminateIdleWorker
+    case suggestTerminate
+
+    public var label: String {
+        switch self {
+        case .deprioritize: return "우선순위 하향(저전력)"
+        case .terminateIdleWorker: return "유휴 워커 안전 종료"
+        case .suggestTerminate: return "종료 제안"
+        }
+    }
+}
+
+public struct ProcessOptimizationCandidate: Identifiable, Equatable, Sendable {
+    public let process: ProcessItem
+    public let action: ProcessOptimizationActionKind
+    public let priority: CleanupPriority
+    public let idleMinutes: Int
+    public let reason: String
+
+    public var id: String { "\(action.rawValue)::\(process.pid)" }
+
+    public init(
+        process: ProcessItem,
+        action: ProcessOptimizationActionKind,
+        priority: CleanupPriority,
+        idleMinutes: Int,
+        reason: String
+    ) {
+        self.process = process
+        self.action = action
+        self.priority = priority
+        self.idleMinutes = idleMinutes
+        self.reason = reason
+    }
+}
+
+public struct ProcessOptimizationPlan: Equatable, Sendable {
+    public let autoActions: [ProcessOptimizationCandidate]
+    public let suggestions: [ProcessOptimizationCandidate]
+
+    public init(
+        autoActions: [ProcessOptimizationCandidate],
+        suggestions: [ProcessOptimizationCandidate]
+    ) {
+        self.autoActions = autoActions
+        self.suggestions = suggestions
+    }
+
+    public static let empty = ProcessOptimizationPlan(autoActions: [], suggestions: [])
+}
+
+public enum AutoActivityKind: String, Codable, Sendable {
+    case processOptimized
+    case quitCacheCleaned
+    case autoCacheCleaned
+
+    public var label: String {
+        switch self {
+        case .processOptimized: return "메모리·프로세스"
+        case .quitCacheCleaned: return "앱 종료 캐시"
+        case .autoCacheCleaned: return "안전 캐시"
+        }
+    }
+}
+
+public struct AutoActivityEntry: Identifiable, Codable, Equatable, Sendable {
+    public let id: UUID
+    public let timestamp: Date
+    public let kind: AutoActivityKind
+    public let title: String
+    public let detail: String
+    public let reclaimedBytes: UInt64
+
+    public init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        kind: AutoActivityKind,
+        title: String,
+        detail: String,
+        reclaimedBytes: UInt64
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.kind = kind
+        self.title = title
+        self.detail = detail
+        self.reclaimedBytes = reclaimedBytes
+    }
+}
+
+public enum QuitCachePolicyMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case autoTrash = "자동 휴지통 이동"
+    case askFirst = "우선순위 제안으로 묻기"
+
+    public var id: String { rawValue }
+}
+
 public struct AppSettings: Codable, Equatable, Sendable {
     public var refreshIntervalSeconds: Double
     public var menuBarStyle: MenuBarDisplayStyle
@@ -434,6 +533,20 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var autoMonitorMinSizeMB: Int
     public var autoMonitorNotifications: Bool
 
+    // 메모리·프로세스 자동 최적화 설정
+    public var autoMemoryOptimizeEnabled: Bool
+    public var autoMemoryTriggerRAMPercent: Double
+    public var autoMemoryIdleMinutes: Int
+    public var autoMemoryMinProcessMB: Int
+    public var autoTerminateStatelessWorkers: Bool
+    public var excludedProcessNames: [String]
+
+    // 앱 종료 시 캐시 자동 정리 설정
+    public var cleanCacheOnAppQuitEnabled: Bool
+    public var quitCacheMode: QuitCachePolicyMode
+    public var quitCacheMinSizeMB: Int
+    public var quitCacheExcludedBundleIDs: [String]
+
     public init(
         refreshIntervalSeconds: Double = 2.0,
         menuBarStyle: MenuBarDisplayStyle = .both,
@@ -447,7 +560,17 @@ public struct AppSettings: Codable, Equatable, Sendable {
         autoMonitorGraceHours: Int = 24,
         autoMonitorMaxCPUPercent: Double = 45,
         autoMonitorMinSizeMB: Int = 50,
-        autoMonitorNotifications: Bool = true
+        autoMonitorNotifications: Bool = true,
+        autoMemoryOptimizeEnabled: Bool = true,
+        autoMemoryTriggerRAMPercent: Double = 78,
+        autoMemoryIdleMinutes: Int = 15,
+        autoMemoryMinProcessMB: Int = 250,
+        autoTerminateStatelessWorkers: Bool = true,
+        excludedProcessNames: [String] = [],
+        cleanCacheOnAppQuitEnabled: Bool = true,
+        quitCacheMode: QuitCachePolicyMode = .autoTrash,
+        quitCacheMinSizeMB: Int = 5,
+        quitCacheExcludedBundleIDs: [String] = []
     ) {
         self.refreshIntervalSeconds = refreshIntervalSeconds
         self.menuBarStyle = menuBarStyle
@@ -462,6 +585,16 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.autoMonitorMaxCPUPercent = autoMonitorMaxCPUPercent
         self.autoMonitorMinSizeMB = autoMonitorMinSizeMB
         self.autoMonitorNotifications = autoMonitorNotifications
+        self.autoMemoryOptimizeEnabled = autoMemoryOptimizeEnabled
+        self.autoMemoryTriggerRAMPercent = autoMemoryTriggerRAMPercent
+        self.autoMemoryIdleMinutes = autoMemoryIdleMinutes
+        self.autoMemoryMinProcessMB = autoMemoryMinProcessMB
+        self.autoTerminateStatelessWorkers = autoTerminateStatelessWorkers
+        self.excludedProcessNames = excludedProcessNames
+        self.cleanCacheOnAppQuitEnabled = cleanCacheOnAppQuitEnabled
+        self.quitCacheMode = quitCacheMode
+        self.quitCacheMinSizeMB = quitCacheMinSizeMB
+        self.quitCacheExcludedBundleIDs = quitCacheExcludedBundleIDs
     }
 
     public init(from decoder: Decoder) throws {
@@ -479,6 +612,16 @@ public struct AppSettings: Codable, Equatable, Sendable {
         autoMonitorMaxCPUPercent = try c.decodeIfPresent(Double.self, forKey: .autoMonitorMaxCPUPercent) ?? 45
         autoMonitorMinSizeMB = try c.decodeIfPresent(Int.self, forKey: .autoMonitorMinSizeMB) ?? 50
         autoMonitorNotifications = try c.decodeIfPresent(Bool.self, forKey: .autoMonitorNotifications) ?? true
+        autoMemoryOptimizeEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoMemoryOptimizeEnabled) ?? true
+        autoMemoryTriggerRAMPercent = try c.decodeIfPresent(Double.self, forKey: .autoMemoryTriggerRAMPercent) ?? 78
+        autoMemoryIdleMinutes = try c.decodeIfPresent(Int.self, forKey: .autoMemoryIdleMinutes) ?? 15
+        autoMemoryMinProcessMB = try c.decodeIfPresent(Int.self, forKey: .autoMemoryMinProcessMB) ?? 250
+        autoTerminateStatelessWorkers = try c.decodeIfPresent(Bool.self, forKey: .autoTerminateStatelessWorkers) ?? true
+        excludedProcessNames = try c.decodeIfPresent([String].self, forKey: .excludedProcessNames) ?? []
+        cleanCacheOnAppQuitEnabled = try c.decodeIfPresent(Bool.self, forKey: .cleanCacheOnAppQuitEnabled) ?? true
+        quitCacheMode = try c.decodeIfPresent(QuitCachePolicyMode.self, forKey: .quitCacheMode) ?? .autoTrash
+        quitCacheMinSizeMB = try c.decodeIfPresent(Int.self, forKey: .quitCacheMinSizeMB) ?? 5
+        quitCacheExcludedBundleIDs = try c.decodeIfPresent([String].self, forKey: .quitCacheExcludedBundleIDs) ?? []
     }
 
     public static func defaultSettings(homeDirectory: String) -> AppSettings {
@@ -500,7 +643,17 @@ public struct AppSettings: Codable, Equatable, Sendable {
             autoMonitorGraceHours: 24,
             autoMonitorMaxCPUPercent: 45,
             autoMonitorMinSizeMB: 50,
-            autoMonitorNotifications: true
+            autoMonitorNotifications: true,
+            autoMemoryOptimizeEnabled: true,
+            autoMemoryTriggerRAMPercent: 78,
+            autoMemoryIdleMinutes: 15,
+            autoMemoryMinProcessMB: 250,
+            autoTerminateStatelessWorkers: true,
+            excludedProcessNames: [],
+            cleanCacheOnAppQuitEnabled: true,
+            quitCacheMode: .autoTrash,
+            quitCacheMinSizeMB: 5,
+            quitCacheExcludedBundleIDs: []
         )
     }
 }

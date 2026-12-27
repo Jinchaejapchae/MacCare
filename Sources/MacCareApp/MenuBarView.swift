@@ -226,7 +226,14 @@ struct MenuBarView: View {
                 }
             }
             Spacer()
-            Button(model.lastScanDate == nil ? "스캔" : "최적화") {
+            Button(model.isOptimizingMemory ? "정리 중" : "RAM 정리") {
+                model.optimizeMemoryAndProcesses(manual: true)
+            }
+            .controlSize(.small)
+            .disabled(model.isOptimizingMemory)
+            .help("유휴 메모리·백그라운드 프로세스 즉시 최적화")
+
+            Button(model.lastScanDate == nil ? "스캔" : "디스크") {
                 if model.lastScanDate == nil {
                     model.startCleanupScan()
                 }

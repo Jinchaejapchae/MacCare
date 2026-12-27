@@ -359,6 +359,166 @@ struct DashboardView: View {
                     }
                 }
 
+                // App-Quit Cache Approval Card (only when quitCacheMode == .askFirst)
+                if !model.quitCacheSuggestions.isEmpty {
+                    let totalQuitBytes = model.quitCacheSuggestions.reduce(UInt64(0)) { $0 &+ $1.item.sizeBytes }
+                    panelBox(stroke: Color.blue.opacity(0.45)) {
+                        HStack {
+                            Label("앱 종료 캐시 승인 대기", systemImage: "trash")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Text("\(model.quitCacheSuggestions.count)개 · \(Formatters.bytes(totalQuitBytes))")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                        }
+                        VStack(spacing: 6) {
+                            ForEach(model.quitCacheSuggestions.prefix(6)) { candidate in
+                                HStack(spacing: 8) {
+                                    Text(candidate.priority.badge)
+                                        .font(.system(size: 10, weight: .bold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(priorityColor(candidate.priority).opacity(0.18))
+                                        .foregroundStyle(priorityColor(candidate.priority))
+                                        .clipShape(Capsule())
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(candidate.item.name)
+                                            .font(.caption.weight(.medium))
+                                        Text(candidate.reason)
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Text(Formatters.bytes(candidate.item.sizeBytes))
+                                        .font(.caption.weight(.semibold).monospacedDigit())
+                                }
+                            }
+                        }
+                        HStack(spacing: 8) {
+                            Button("휴지통으로 이동") {
+                                model.approveQuitCacheSuggestions()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(model.isCleaning)
+                            Button("무시") {
+                                model.dismissQuitCacheSuggestions()
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                            Spacer()
+                        }
+                    }
+                }
+
+                // Auto Memory/Process Optimizer & Quit-Cache Status Panel
+                panelBox {
+                    HStack {
+                        Label("자동 최적화 현황", systemImage: "bolt")
+                            .font(.headline)
+                        Spacer()
+                        Button(model.isOptimizingMemory ? "최적화 중…" : "지금 메모리·프로세스 최적화") {
+                            model.optimizeMemoryAndProcesses(manual: true)
+                        }
+                        .controlSize(.small)
+                        .disabled(model.isOptimizingMemory)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text("메모리·프로세스:")
+                                .font(.caption.weight(.medium))
+                            Text(model.memoryOptimizerStatus)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 6) {
+                            Text("앱 종료 캐시:")
+                                .font(.caption.weight(.medium))
+                            Text(model.quitCacheStatus)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if !model.processSuggestions.isEmpty {
+                        Divider()
+                        Text("직접 확인 후 종료 권장 (유휴 고메모리 앱)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        VStack(spacing: 6) {
+                            ForEach(model.processSuggestions.prefix(5)) { candidate in
+                                HStack(spacing: 8) {
+                                    Text(candidate.priority.badge)
+                                        .font(.system(size: 9, weight: .bold))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(priorityColor(candidate.priority).opacity(0.18))
+                                        .foregroundStyle(priorityColor(candidate.priority))
+                                        .clipShape(Capsule())
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text("\(candidate.process.displayName) (PID \(candidate.process.pid))")
+                                            .font(.caption.weight(.medium))
+                                        Text(candidate.reason)
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Button("종료") {
+                                        model.terminateCandidate = candidate.process
+                                    }
+                                    .controlSize(.small)
+                                    Button {
+                                        model.dismissProcessSuggestion(candidate)
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.caption2)
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                        }
+                    }
+
+                    if !model.activityLog.isEmpty {
+                        Divider()
+                        HStack {
+                            Text("최근 자동 최적화 기록")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("기록 지우기") {
+                                model.clearActivityLog()
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        }
+                        VStack(spacing: 5) {
+                            ForEach(model.activityLog.prefix(5)) { entry in
+                                HStack(spacing: 8) {
+                                    Text(entry.kind.label)
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.secondary.opacity(0.14))
+                                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                                    Text(entry.title)
+                                        .font(.caption)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    if entry.reclaimedBytes > 0 {
+                                        Text(Formatters.bytes(entry.reclaimedBytes))
+                                            .font(.caption2.weight(.medium).monospacedDigit())
+                                            .foregroundStyle(.green)
+                                    }
+                                    Text(Formatters.daysAgo(entry.timestamp))
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Quick diagnosis hints
                 let highCPU = model.snapshot.cpu.totalPercent >= model.settings.alertCPUThreshold
                 let highRAM = model.snapshot.memory.usedPercent >= model.settings.alertRAMThreshold
@@ -395,9 +555,14 @@ struct DashboardView: View {
                 Text("프로세스")
                     .font(.title3.weight(.semibold))
                 Spacer()
+                Button(model.isOptimizingMemory ? "최적화 중…" : "유휴 최적화") {
+                    model.optimizeMemoryAndProcesses(manual: true)
+                }
+                .controlSize(.small)
+                .disabled(model.isOptimizingMemory)
                 TextField("이름·PID·명령 검색", text: $model.processQuery)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 210)
+                    .frame(width: 190)
                 Picker("정렬", selection: $model.processSort) {
                     ForEach(ProcessSortMode.allCases) { mode in
                         Text(mode.rawValue).tag(mode)
@@ -414,6 +579,20 @@ struct DashboardView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
+
+            if !model.processSuggestions.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "bolt")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Text("장시간 유휴 고메모리 프로세스 \(model.processSuggestions.count)개 발견 — 현황 탭 또는 아래 목록에서 확인 후 종료할 수 있습니다.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 6)
+            }
 
             HStack(spacing: 6) {
                 tagChip(label: "전체", selected: model.processFilterTag == nil) {
@@ -770,6 +949,117 @@ struct DashboardView: View {
                     .disabled(model.isAutoChecking)
                 }
                 Text("작업 중인 앱·기본 시스템·앱 잔여물·AI 모델은 자동 제안에서 제외되며, 항상 우선순위(P1/P2/P3)로 먼저 물어본 뒤 휴지통으로만 이동합니다.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("메모리 · 프로세스 자동 최적화") {
+                Toggle("유휴 메모리·프로세스 자동 최적화 켜기 (3분 주기)", isOn: $model.settings.autoMemoryOptimizeEnabled)
+                Stepper(
+                    "작동 RAM 기준: \(Int(model.settings.autoMemoryTriggerRAMPercent))% 이상 (또는 압력 주의/높음)",
+                    value: $model.settings.autoMemoryTriggerRAMPercent,
+                    in: 50...95,
+                    step: 5
+                )
+                .disabled(!model.settings.autoMemoryOptimizeEnabled)
+                Picker("연속 유휴 판단 기준", selection: $model.settings.autoMemoryIdleMinutes) {
+                    Text("5분").tag(5)
+                    Text("15분 (권장)").tag(15)
+                    Text("30분").tag(30)
+                    Text("60분").tag(60)
+                }
+                .disabled(!model.settings.autoMemoryOptimizeEnabled)
+                Stepper(
+                    "대상 최소 메모리: \(model.settings.autoMemoryMinProcessMB) MB",
+                    value: $model.settings.autoMemoryMinProcessMB,
+                    in: 100...2000,
+                    step: 50
+                )
+                .disabled(!model.settings.autoMemoryOptimizeEnabled)
+                Toggle("장시간 유휴 무상태 워커 자동 안전 종료 (SIGTERM)", isOn: $model.settings.autoTerminateStatelessWorkers)
+                    .disabled(!model.settings.autoMemoryOptimizeEnabled)
+                Text("활성 전면 앱·시스템 프로세스·일반 작업 앱은 절대 자동 종료하지 않습니다. 언어 서버·유휴 로컬 AI 워커 등 재시작 가능한 백그라운드 워커만 안전 종료하며, 일반 고메모리 유휴 앱은 비파괴 우선순위 하향(nice +10)과 종료 제안만 표시합니다.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                ForEach(model.settings.excludedProcessNames, id: \.self) { name in
+                    HStack {
+                        Text(name)
+                            .font(.caption)
+                        Spacer()
+                        Button("제거") {
+                            model.removeExcludedProcess(name)
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    }
+                }
+                HStack(spacing: 8) {
+                    TextField("제외할 프로세스 이름 (예: ollama, node)", text: $model.excludedProcessDraft)
+                        .textFieldStyle(.roundedBorder)
+                    Button("제외 추가") {
+                        model.addExcludedProcess(model.excludedProcessDraft)
+                    }
+                    .controlSize(.small)
+                    .disabled(model.excludedProcessDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                HStack {
+                    Text(model.memoryOptimizerStatus)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button(model.isOptimizingMemory ? "최적화 중…" : "지금 최적화 실행") {
+                        model.optimizeMemoryAndProcesses(manual: true)
+                    }
+                    .controlSize(.small)
+                    .disabled(model.isOptimizingMemory)
+                }
+            }
+
+            Section("프로그램 종료 시 캐시 자동 정리") {
+                Toggle("앱 종료 시 캐시 자동 정리 켜기 (유휴 CPU 0%)", isOn: $model.settings.cleanCacheOnAppQuitEnabled)
+                Picker("정리 방식", selection: $model.settings.quitCacheMode) {
+                    ForEach(QuitCachePolicyMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .disabled(!model.settings.cleanCacheOnAppQuitEnabled)
+                Picker("최소 캐시 크기", selection: $model.settings.quitCacheMinSizeMB) {
+                    Text("1 MB 이상").tag(1)
+                    Text("5 MB 이상 (권장)").tag(5)
+                    Text("10 MB 이상").tag(10)
+                    Text("25 MB 이상").tag(25)
+                    Text("50 MB 이상").tag(50)
+                }
+                .disabled(!model.settings.cleanCacheOnAppQuitEnabled)
+                Text("앱이 완전히 종료된 뒤 2초 확인 후 로그인·설정·북마크는 건드리지 않고 재생성 가능한 캐시 폴더(Library/Caches, GPUCache, Code Cache 등)만 휴지통으로 이동합니다. Apple 시스템 앱·MacCare·1Password는 자동 보호됩니다.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                ForEach(model.settings.quitCacheExcludedBundleIDs, id: \.self) { appID in
+                    HStack {
+                        Text(appID)
+                            .font(.caption)
+                        Spacer()
+                        Button("제거") {
+                            model.removeQuitCacheExcluded(appID)
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    }
+                }
+                HStack(spacing: 8) {
+                    TextField("캐시 유지할 앱 이름 또는 번들 ID (예: Chrome, Xcode)", text: $model.quitCacheExcludedDraft)
+                        .textFieldStyle(.roundedBorder)
+                    Button("제외 추가") {
+                        model.addQuitCacheExcluded(model.quitCacheExcludedDraft)
+                    }
+                    .controlSize(.small)
+                    .disabled(model.quitCacheExcludedDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                Text(model.quitCacheStatus)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }

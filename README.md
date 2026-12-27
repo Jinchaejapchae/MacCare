@@ -12,11 +12,11 @@
 1. **상단 메뉴바 팝오버**
    - CPU · RAM(메모리 압력·앱·압축·스왑) · 디스크 실시간 게이지 및 스파크라인
    - 부하 상위 TOP 5 프로세스 즉시 확인 및 안전 종료(`SIGTERM`)
-   - 메뉴바 표시 형식 전환 (`CPU + RAM` / `CPU만` / `RAM만` / `아이콘만`)
+   - 원클릭 **RAM 정리** · 디스크 스캔 버튼 및 메뉴바 표시 형식 전환 (`CPU + RAM` / `CPU만` / `RAM만` / `아이콘만`)
 
 2. **통합 대시보드 (단일 창 4탭)**
-   - **현황**: CPU 사용자/시스템/Load Average, RAM/스왑 추이, APFS 제거 가능 공간, **MacCare 자가 CPU 실측 배지(`getrusage`)**, **우선순위(`P1`/`P2`/`P3`) 자동 감지 정리 제안 카드**, 버벅임 경고 힌트
-   - **프로세스**: CPU 순 / RAM 순 정렬, 검색, 태그 필터(`AI` / `DEV` / `WEB` / `SYS`), 확인 후 `SIGTERM` (2차 확인 시 `SIGKILL`)
+   - **현황**: CPU 사용자/시스템/Load Average, RAM/스왑 추이, APFS 제거 가능 공간, **MacCare 자가 CPU 실측 배지(`getrusage`)**, **우선순위(`P1`/`P2`/`P3`) 자동 감지 정리 제안 카드**, **자동 최적화 현황(메모리·프로세스 자동 최적화 · 앱 종료 캐시 감시 · 최근 활동 기록)**, 버벅임 경고 힌트
+   - **프로세스**: CPU 순 / RAM 순 정렬, 검색, 태그 필터(`AI` / `DEV` / `WEB` / `SYS`), **유휴 메모리·프로세스 즉시 최적화**, 확인 후 `SIGTERM` (2차 확인 시 `SIGKILL`)
    - **디스크 최적화**:
      - 앱 삭제 잔여물 (삭제된 앱의 `Application Support`, `Caches`, `Preferences`, `Logs`, `Saved Application State`, `WebKit`, `HTTPStorages`, `Containers`, `Group Containers`, `LaunchAgents`, `Application Scripts` — 리버스 도메인 기준 보수적 탐지, 수동 확인 후 선택)
      - 시스템 · 앱 캐시 (`~/Library/Caches`, `~/Library/Logs`)
@@ -25,7 +25,12 @@
      - 로컬 AI 모델 캐시 (HuggingFace, Ollama, LM Studio, PyTorch — 절대 자동 선택 안 함)
      - 다운로드(설치 파일 `.dmg`/`.pkg`/`.xip`/`.mpkg` · 대용량 · 오래된 파일) · 휴지통 비우기(복구 불가 별도 확인)
      - Docker 미사용 빌드 캐시 / 이미지 조회 및 정리(별도 확인)
-   - **설정**: 메뉴바 표시, 갱신 주기(1초/2초/5초), 로그인 시 자동 실행(`SMAppService`), **저부하 자동 감지(10~60분 주기 · QoS `.background` · CPU 45%+ 건너뜀 · 작업 중 도구 및 24시간 내 수정 보호 · 승인 전 삭제 금지 · 알림/보류)**, 오래된 항목 기준 일수, 대용량 다운로드 기준 MB, `node_modules` 탐색 폴더 관리
+   - **설정**:
+     - 메뉴바 표시, 갱신 주기(1초/2초/5초), 로그인 시 자동 실행(`SMAppService`)
+     - **저부하 자동 감지** (10~60분 주기 · QoS `.background` · CPU 45%+ 건너뜀 · 작업 중 도구 및 24시간 내 수정 보호 · 승인 전 삭제 금지 · 알림/보류)
+     - **메모리 · 프로세스 자동 최적화** (3분 주기 · RAM 임계치/압력 기준 · 연속 유휴 시간 · 전면 활성 앱 트리/시스템/사용자 제외 보호 · 유휴 무상태 워커 안전 종료 `SIGTERM` · 일반 백그라운드 앱 비파괴 `nice +10` + 종료 제안)
+     - **프로그램 종료 시 캐시 자동 정리** (`didTerminateApplicationNotification` 이벤트 기반 유휴 CPU 0% · 종료 2초 후 재실행 여부 재검증 · 재생성 가능한 캐시 전용 폴더만 휴지통 이동 또는 승인 후 이동 · 앱별 제외 목록)
+     - 오래된 항목 기준 일수, 대용량 다운로드 기준 MB, `node_modules` 탐색 폴더 관리
 
 ## 맥북에서 1-Step 설치 및 실행
 
