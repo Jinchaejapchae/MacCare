@@ -145,11 +145,25 @@ def main() -> int:
     try:
         with plist_path.open("rb") as f:
             plist = plistlib.load(f)
-        for key in ("CFBundleExecutable", "CFBundleIdentifier", "LSMinimumSystemVersion", "LSUIElement"):
+        for key in ("CFBundleExecutable", "CFBundleIconFile", "CFBundleIdentifier", "LSMinimumSystemVersion", "LSUIElement"):
             if key not in plist:
                 errors.append(f"Info.plist missing required key: {key}")
     except Exception as exc:
         errors.append(f"Info.plist parse error: {exc}")
+
+    # Validate icon assets (macOS .icns, Windows .ico, master PNG)
+    icon_checks = [
+        (ROOT / "assets" / "AppIcon.icns", b"icns"),
+        (ROOT / "assets" / "MacCare.ico", b"\x00\x00\x01\x00"),
+        (ROOT / "assets" / "AppIcon-1024.png", b"\x89PNG"),
+    ]
+    for icon_path, magic in icon_checks:
+        if not icon_path.is_file():
+            errors.append(f"Missing icon asset: {icon_path.relative_to(ROOT)}")
+        else:
+            head = icon_path.read_bytes()[: len(magic)]
+            if head != magic:
+                errors.append(f"Invalid header in {icon_path.relative_to(ROOT)}")
 
     # Validate Package.swift exists and references expected targets
     pkg_text = (ROOT / "Package.swift").read_text(encoding="utf-8")

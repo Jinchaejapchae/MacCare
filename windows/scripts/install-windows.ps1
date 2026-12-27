@@ -1,4 +1,4 @@
-﻿# MacCare for Windows 1-Step 설치
+# MacCare for Windows 1-Step 설치
 #  - 배포 폴더(MacCare.exe 옆)에서 실행하면: 그대로 설치
 #  - 저장소의 windows\scripts 에서 실행하면: Swift로 빌드한 뒤 설치 (Swift for Windows 필요)
 # 설치 위치: %LOCALAPPDATA%\Programs\MacCare  · 시작 메뉴/바탕 화면 바로가기 · 설치 후 바로 실행
@@ -45,17 +45,20 @@ Copy-Item (Join-Path $Source "*") $InstallDir -Recurse -Force
 $Exe = Join-Path $InstallDir "MacCare.exe"
 Write-Host "설치 완료: $Exe"
 
+$Icon = Join-Path $InstallDir "MacCare.ico"
 $shell = New-Object -ComObject WScript.Shell
 $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\MacCare.lnk"
 $link = $shell.CreateShortcut($startMenu)
 $link.TargetPath = $Exe
 $link.WorkingDirectory = $InstallDir
+if (Test-Path $Icon) { $link.IconLocation = "$Icon,0" }
 $link.Save()
 if (-not $NoDesktop) {
     $desktop = Join-Path ([Environment]::GetFolderPath("Desktop")) "MacCare.lnk"
     $link = $shell.CreateShortcut($desktop)
     $link.TargetPath = $Exe
     $link.WorkingDirectory = $InstallDir
+    if (Test-Path $Icon) { $link.IconLocation = "$Icon,0" }
     $link.Save()
 }
 

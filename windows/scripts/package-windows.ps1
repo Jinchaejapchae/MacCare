@@ -1,4 +1,4 @@
-﻿# MacCare for Windows 배포 폴더 만들기
+# MacCare for Windows 배포 폴더 만들기
 # swift build -c release 로 만든 실행 파일과 필요한 DLL(Swift 런타임 · WinUI 부트스트래퍼)을 한 폴더에 모은다.
 param(
     [string]$Configuration = "release",
@@ -44,6 +44,12 @@ if ($swiftCore) {
     Write-Host "Swift 런타임 포함: $runtimeDir"
 } else {
     Write-Warning "swiftCore.dll을 PATH에서 찾지 못했습니다. Swift가 없는 PC에서는 실행되지 않을 수 있습니다."
+}
+
+$RepoRoot = Split-Path -Parent $WindowsDir
+$IconFile = Join-Path $RepoRoot "assets\MacCare.ico"
+if (Test-Path $IconFile) {
+    Copy-Item $IconFile (Join-Path $Output "MacCare.ico")
 }
 
 Copy-Item (Join-Path $PSScriptRoot "install-windows.ps1") $Output

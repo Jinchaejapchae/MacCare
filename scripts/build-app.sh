@@ -50,6 +50,9 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/MacCare"
 chmod +x "$APP_BUNDLE/Contents/MacOS/MacCare"
 cp "$REPO_ROOT/Sources/MacCareApp/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+if [ -f "$REPO_ROOT/assets/AppIcon.icns" ]; then
+  cp "$REPO_ROOT/assets/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+fi
 
 if command -v codesign >/dev/null 2>&1; then
   codesign --force --deep --sign - "$APP_BUNDLE"
@@ -76,6 +79,7 @@ fi
 
 rm -rf "$DEST_APP"
 cp -R "$APP_BUNDLE" "$DEST_APP"
+touch "$DEST_APP"
 echo "설치 완료: $DEST_APP"
 
 if [ "$CREATE_DESKTOP_SHORTCUT" -eq 1 ]; then

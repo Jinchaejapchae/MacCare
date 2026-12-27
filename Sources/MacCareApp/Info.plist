@@ -8,6 +8,8 @@
     <string>MacCare</string>
     <key>CFBundleExecutable</key>
     <string>MacCare</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.jinchaejapchae.maccare</string>
     <key>CFBundleInfoDictionaryVersion</key>
